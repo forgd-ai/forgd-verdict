@@ -25,9 +25,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--window", default="7d", choices=["24h", "7d", "30d", "all"])
     args = parser.parse_args(argv)
 
+    from ..applog import configure_logging
     from ..entitlements import MODE_NONE
     from ..policy import PolicyNotFound
     from .app import create_app
+
+    # Before create_app, which logs the store fallback and auth warnings.
+    # stderr, so a --render run's stdout stays the one line it prints.
+    configure_logging(stream=sys.stderr)
 
     try:
         app = create_app(args.store, args.require_principal or None)

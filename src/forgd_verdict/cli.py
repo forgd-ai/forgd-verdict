@@ -793,11 +793,14 @@ def _migrate_markers(args, store) -> int:
 def _cmd_ingest(args: argparse.Namespace) -> int:
     import os
 
+    from .applog import configure_logging
     from .compliance.ingest import run_ingest
     from .policy import load_policy
     from .store import open_store
 
     policy = load_policy(args.policy)
+    # stderr: stdout is the run's JSON summary.
+    configure_logging(str(policy.server.get("log_level", "INFO")), stream=sys.stderr)
     spec = args.store or policy.server.get("store") or os.environ.get(
         "FORGD_VERDICT_STORE"
     )

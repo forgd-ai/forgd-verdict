@@ -22,7 +22,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.policy:
         os.environ["FORGD_VERDICT_POLICY"] = str(args.policy)
 
+    from ..applog import configure_logging
     from ..policy import PolicyNotFound, Unsalted, load_policy
+
+    configure_logging(args.log_level, stream=sys.stderr)
 
     try:
         policy = load_policy(args.policy)
