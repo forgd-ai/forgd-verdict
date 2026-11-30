@@ -20,6 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args(argv)
 
+    from ..applog import configure_logging
     from ..policy import load_policy, policy_error
     from . import config
 
@@ -28,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - YAML, JSON and OS errors alike
         print(f"refusing to start the connector: {policy_error(exc)}", file=sys.stderr)
         return 2
+    configure_logging(str(policy.server.get("log_level", "INFO")), stream=sys.stderr)
     try:
         cfg = config.load(policy)
     except ValueError as exc:
