@@ -445,6 +445,14 @@ Cowork and office agent telemetry are available on Team and Enterprise,
 unlike the Compliance API. For a Team workspace this adapter is the only
 fleetwide visibility there is.
 
+**Cowork's `user.id` changes every session.** Each Cowork session runs in a
+fresh VM and exports a new `user.id`, so it identifies neither a person nor a
+machine. The collector records a finding's actor as the first of
+`user.email`, `user.account_uuid` and `user.id` that the event carries, so
+Cowork findings are attributed to the person. A query over the stored events
+or a sink table that groups on `user.id` counts each Cowork session as a
+separate user; group on `user.email` instead.
+
 | Response | When |
 |---|---|
 | `200` | accepted and queued for the store writer; not yet written (see below) |
