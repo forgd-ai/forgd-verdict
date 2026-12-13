@@ -38,6 +38,7 @@ from ..models import (
     Verdict,
     digest,
     load_json,
+    make_reference_id,
     pseudonym,
     ulid,
 )
@@ -817,6 +818,10 @@ class Intake:
             verdict = Verdict(action=ACTION_ALLOW, reference_id=verdict.reference_id,
                               findings=verdict.findings,
                               findings_count=verdict.findings_count)
+        # `decide` gives an allow no reference. Every /scan answer carries
+        # one, the same value its record stores.
+        if verdict.reference_id is None:
+            verdict.reference_id = make_reference_id("scan")
 
         if self.store is not None:
             record = _bind_to_writer(VerdictRecord(
@@ -839,6 +844,7 @@ class Intake:
 
         return {
             **verdict.to_wire(),
+            "reference_id": verdict.reference_id,
             "shadow_action": shadow,
             "detectors": sorted({f.detector for f in findings}),
             "tiers_dropped": dropped,

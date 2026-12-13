@@ -13,6 +13,7 @@ import pytest
 from conftest import FAKE_AWS_KEY, FAKE_SSN, ASGIClient
 
 from forgd_verdict.intake.app import Intake, _agent_surface, _is_frame, scan_frame
+from forgd_verdict.models import REFERENCE_ID_MAX, sanitize_reference_id
 from forgd_verdict.policy import DEFAULT_POLICY, Policy, _deep_merge
 from forgd_verdict.store import LocalFileStore
 from forgd_verdict.store.base import ORG_UNATTRIBUTED, SOURCE_AGENT_SCAN
@@ -417,6 +418,59 @@ async def test_a_benign_unknown_frame_is_allowed(tmp_path):
     finally:
         app.close()
     assert status == 200 and body["action"] == "allow" and body["findings_count"] == 0
+
+
+async def test_a_clean_frame_answer_carries_its_records_reference(intake):
+    """An allow carries a reference too, the one its record stores."""
+    _, body = await ASGIClient(intake).post("/scan", frame([user("hello")]), auth())
+    assert body["action"] == "allow"
+    (rec,) = written(intake)
+    assert body["reference_id"] and body["reference_id"] == rec.reference_id
+    assert body["reference_id"].startswith("fv_scan_")
+    assert len(body["reference_id"]) <= REFERENCE_ID_MAX
+    assert sanitize_reference_id(body["reference_id"]) == body["reference_id"]
+
+
+@pytest.mark.parametrize("mode", ["observe", "archive"])
+async def test_a_shadow_deny_answer_carries_the_denys_reference(tmp_path, mode):
+    app = Intake(_policy(mode=mode), store=LocalFileStore(tmp_path, instance="t"))
+    try:
+        _, body = await ASGIClient(app).post(
+            "/scan", frame([user(f"deploy with {FAKE_AWS_KEY}")]), auth())
+        (rec,) = written(app)
+    finally:
+        app.close()
+    assert body["action"] == "allow" and body["shadow_action"] == "deny"
+    assert body["reference_id"] == rec.reference_id
+    assert not body["reference_id"].startswith("fv_scan_")
+
+
+async def test_an_unknown_frame_allow_carries_a_reference(intake):
+    _, body = await ASGIClient(intake).post("/scan", json.dumps(
+        {"type": "note.check", "text": "meeting moved to Tuesday"}).encode(), auth())
+    assert body["action"] == "allow" and body["shadow_action"] == "allow"
+    (rec,) = written(intake)
+    assert body["reference_id"] and body["reference_id"] == rec.reference_id
+
+
+async def test_each_allow_gets_its_own_reference(intake):
+    client = ASGIClient(intake)
+    _, a = await client.post("/scan", frame([user("hello")], session="a"), auth())
+    _, b = await client.post("/scan", frame([user("hello")], session="b"), auth())
+    _, c = await client.post("/scan", frame([user("hello"), user("again")], session="a"),
+                             auth())
+    refs = [a["reference_id"], b["reference_id"], c["reference_id"]]
+    assert all(refs) and len(set(refs)) == 3
+    assert sorted(refs) == sorted(r.reference_id for r in written(intake))
+
+
+async def test_a_storeless_allow_still_carries_a_reference():
+    app = Intake(_policy(), store=None)
+    try:
+        _, body = await ASGIClient(app).post("/scan", frame([user("hello")]), auth())
+    finally:
+        app.close()
+    assert body["action"] == "allow" and body["reference_id"].startswith("fv_scan_")
 
 
 async def test_a_secret_in_an_unknown_frame_is_found_past_the_size_limit(tmp_path):
