@@ -99,6 +99,9 @@ else:
   or log it where support can find it. Every answer carries one, an allow
   included, so a caller that keeps it with what it stored can find the check
   that let it through. It is at most 50 characters of `[A-Za-z0-9._:/-]`.
+  A deployment with no store returns a reference that joins to nothing, and
+  a record the store writer had no room for is lost though its answer was
+  returned; `/stats` counts those under the sink's `dropped`.
 - **A failure is not an allow.** An unreachable `/scan` is an exception in your
   code, and the check cannot fail closed on your behalf. Treat a timeout or an
   error the way the organization's inference hook is set to fail: if that is
