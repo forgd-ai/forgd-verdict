@@ -15,7 +15,8 @@ code.claude.com/docs/en/hooks):
     fails open silently -- the hook runs, reports success, and the prompt or
     call proceeds. Under exit 2 it still blocks, and the reason comes from
     stderr:
-      - PreToolUse:       `{"hookSpecificOutput": {"hookEventName": ...,
+      - PreToolUse, PreSkillShellCommand:
+                          `{"hookSpecificOutput": {"hookEventName": ...,
                             "permissionDecision": "deny",
                             "permissionDecisionReason": ...}}`
       - UserPromptSubmit, UserPromptExpansion, PostToolUse:
@@ -204,6 +205,7 @@ _SUBJECTS = {
     "UserPromptExpansion": "command expansion",
     "PreToolUse": "tool call",
     "PostToolUse": "tool call",
+    "PreSkillShellCommand": "skill shell command",
 }
 
 

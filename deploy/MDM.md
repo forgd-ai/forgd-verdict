@@ -321,6 +321,46 @@ can register their own. The first two weeks of
   `disableCommandPluginSources` is explicitly `false`.
 * Under first-wins it counts only in the selected source, as above.
 
+A `policyHelper`'s emitted `managedSettings` is the whole managed policy
+for the session, so it carries the hooks and `allowManagedHooksOnly`
+itself. A helper that emits a settings object with no `managedSettings`
+key applies nothing, and Claude Code reports no error.
+
+### Skill shell commands (`PreSkillShellCommand`)
+
+A skill, or a command such as `/security-review`, can run shell commands
+as it loads (`` !`<command>` `` in its file). `PreToolUse` does not fire
+for them; `PreSkillShellCommand` does, from Claude Code v2.1.332. The
+shipped fragments do not register it, because an earlier version given a
+settings file that does opens each interactive session with an
+`Unknown hook event "PreSkillShellCommand" was ignored` warning.
+
+Once the fleet runs v2.1.332 or later, which `requiredMinimumVersion`
+can enforce, add `PreSkillShellCommand` to `hook.enabled_events` in the
+policy and this entry beside `PreToolUse` in the same managed source,
+with the same `command` and `args` as the fragment's other entries. An
+event registered but not enabled scans nothing.
+
+```json
+"PreSkillShellCommand": [
+  {
+    "matcher": "Bash|PowerShell",
+    "hooks": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env",
+        "args": ["-i", "/opt/forgd/venv/bin/python", "-I", "-X", "forgd_verdict_hook",
+                 "-m", "forgd_verdict.cli", "hook", "--policy", "/etc/forgd/policy.yaml"],
+        "timeout": 10,
+        "statusMessage": "Scanning skill command for restricted content"
+      }
+    ]
+  }
+]
+```
+
+A block stops that command, and the skill loads without its output.
+
 ## Keeping sensitive files out of Claude's reads
 
 The hook receives the prompt as typed. Content Claude Code attaches from an

@@ -247,6 +247,15 @@ def test_denials_are_joined_by_reference_id(scanner):
     assert summary["sessions_would_deny"] == 1
 
 
+def test_denials_are_counted_by_event(scanner):
+    """`event` is `prompt` (or absent), `tool_call` or `file`."""
+    scan, stub = scanner
+    stub._activities = [{**DENIAL, "reference_id": f"fv_x_{i}", "event": e}
+                        for i, e in enumerate(["tool_call", "file", "file", None])]
+    summary = scan.join_denials([])
+    assert (summary["tool_call"], summary["file"]) == (1, 2)
+
+
 @pytest.mark.parametrize("key", ["some_other_key", "inference_hooks_reference_id",
                                  "hook_reference_id"])
 def test_denial_without_a_reference_id_is_counted_not_guessed(scanner, key):

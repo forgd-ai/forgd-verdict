@@ -32,9 +32,9 @@ organization has a signing secret, three Standard Webhooks headers:
 `webhook-signature` (space-separated `v1,<base64>` values, each an
 HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{raw body}` with the
 standard-base64-decoded secret after `whsec_`). Requests come from
-`160.79.106.0/24`.
+`160.79.104.0/21` or `153.61.216.0/21`; allowlist both.
 
-Two frame types are sent, and others may follow:
+Three frame types are sent, and others may follow:
 
 * `prompt`: the transcript up to the point of inference.
 * `tool_call`: the tool calls in one model response, sent when
@@ -45,6 +45,16 @@ Two frame types are sent, and others may follow:
   `application`, `third_party`, `client`, or a kind not yet defined). The
   server scans the frame whole, without the session cache or the
   transcript checks, and counts it as `tool_call_frames`.
+* `file`: a file a member uploads, sent before it is stored when an Owner
+  turns on **Check files** (beta). It has a `file` object (`file_name`,
+  `media_type`, `size_bytes`, `sensitivity_labels`, `content`) and no
+  `messages` or `model`. `content` is `{"type": "base64", "data": ...}`,
+  the whole file, only with **Send file content** on, and otherwise
+  `{"type": "not_sent", "reason": ...}`. One file can arrive in more than
+  one frame. The server counts it as `file_frames`, decodes the file and
+  scans its text and its `file_name` (see [File frames](#file-frames)),
+  and records it with `event: file`. It does not read
+  `sensitivity_labels`, `media_type` or `size_bytes`.
 
 Top-level fields: `type`, `request_id`, `tenant_id`, `actor` (`type`
 `user`, `id`, `email_address`), `source.application`, `messages`,
@@ -59,7 +69,10 @@ the server instead scans it whole and decides it like a prompt, which
 never answers with an error either.
 
 Bodies are sent untruncated, up to 64 MiB; `server.max_body_bytes`
-defaults to that.
+defaults to that. A file frame with content is about a third larger than
+the file, and a `413` is a webhook failure that counts toward the breaker,
+so a server that accepts less needs **Largest file size (MB)** lowered to
+fit.
 
 The verdict is HTTP 200 with `action` (`allow` or `deny`), and on a deny
 `deny_reason` (truncated at 500 characters) and `reference_id` (at most 50
@@ -68,7 +81,39 @@ a non-200 or an unknown `action`, is a webhook failure and the
 organization's failure handling applies. At most 64 KiB of the response is
 read. The timeout is 1 to 10,000 ms, 5,000 by default, for the whole
 exchange; a failed connection is retried once after 100 ms within it.
-Prompt and tool call frames share one circuit breaker.
+Prompt, tool call and file frames share one circuit breaker.
+
+### File frames
+
+The server decodes `content.data` and reads the file as text:
+
+* A file that decodes as UTF-8, or as UTF-16 with a byte order mark, is
+  scanned whole.
+* A zip archive, which is what a `.docx`, `.xlsx` or `.pptx` is, is read
+  member by member. An XML member is scanned twice: as its character data
+  with the markup removed, so text split across runs is joined, and as its
+  attribute values of at least 9 characters, where hyperlink targets and
+  document properties sit. A zip inside it, such as an embedded workbook,
+  is read the same way, three archives deep. Pictures, media and fonts
+  are skipped, and any other member is scanned as its runs of printable
+  text.
+* Any other file is scanned as its runs of at least 8 printable ASCII
+  characters, as `strings` prints them. Text compressed inside another
+  format, such as a PDF's streams, is not extracted.
+
+An archive is read to at most 2,000 members and 64 MiB inflated. A member
+that is encrypted or damaged, a limit that stops the read, and content
+that is not valid base64 are counted as `file_content_limited` or
+`file_content_undecodable` and add `unscanned:file` to the record's
+`tiers_dropped`, which denies only under `server.on_tier_dropped: deny`.
+Text over the scan size limit is `unscanned:oversize`, as in a prompt,
+and denies whenever a detector is at `block`. A frame without content is
+counted as `file_content_not_sent` and scans only `file_name`.
+
+The unit locators are `file.content`, `file.content.member[i]` (and
+`.attrs`) for an archive's i-th member, and `file.file_name`. A member's
+name is scanned as `file.content.member[i]#key` and never written into a
+locator.
 
 ---
 
@@ -91,8 +136,9 @@ reason:
 | `UserPromptSubmit` | `{"decision": "block", "reason": "...", "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": true}}`. `permissionDecision` is ignored on this event. |
 | `UserPromptExpansion` | `{"decision": "block", "reason": "..."}` at the top level, as `UserPromptSubmit` |
 | `PostToolUse` | `{"decision": "block", "reason": "..."}` at the top level, as `UserPromptExpansion`. The reason is added next to the tool result and Claude still sees the output. |
+| `PreSkillShellCommand` | The `PreToolUse` shape, with `"hookEventName": "PreSkillShellCommand"`. The skill still loads, and Claude reads `[not run: blocked by hook: <reason>]` in place of the command's output. |
 
-`hook.enabled_events` takes only these four events, plus `SessionEnd`,
+`hook.enabled_events` takes only these five events, plus `SessionEnd`,
 which the hook handles without the list. The services and
 `forgd-verdict policy` refuse a policy that names any other event; the
 hook logs a warning naming it, drops it and scans the rest.
@@ -101,6 +147,17 @@ hook logs a warning naming it, drops it and scans the rest.
 It carries `expansion_type` (`slash_command` or `mcp_prompt`),
 `command_name`, `command_args`, `command_source` and the original
 `prompt`, and no expanded content.
+
+`PreSkillShellCommand` fires before a shell command a skill or a command
+such as `/security-review` injects as it loads (`` !`<command>` `` in its
+file). `PreToolUse` does not fire for these commands. It carries
+`tool_name` (`Bash` or `PowerShell`), `tool_input.command`,
+`command_name`, `command_source` and `invoked_by`, and the hook scans
+`tool_input` as it does on `PreToolUse`. Claude Code calls it from
+v2.1.332; an earlier version given a settings file that registers it
+opens each interactive session with an `Unknown hook event` warning. The
+shipped fragments do not register it and the shipped `policy.yaml` does
+not enable it; deploy/MDM.md says how.
 
 `suppressOriginalPrompt` keeps the submitted text out of the block
 message. Without it the message ends with `Original prompt:` and the text,
@@ -127,6 +184,10 @@ event the hook does not recognise produces nothing to scan. The shipped
 `policy.yaml` enables `UserPromptSubmit`, `UserPromptExpansion` and
 `PreToolUse`.
 
+`UserPromptSubmit` also fires on a scheduled task or `/loop` firing, on a
+background subagent reporting back, and on a message another session
+sends, and the hook scans each like a typed prompt.
+
 `hook.expansions` refuses a `UserPromptExpansion` by the command it
 names, before any scan. A rule sets one or more of `command_source`,
 `expansion_type` and `command_name`, and matches when every field it
@@ -147,8 +208,8 @@ to 60. Hook entries accept `args` (exec form) as well as `command`.
 
 A hook that fails, times out or cannot start is a non-blocking error, and
 the action goes ahead. From Claude Code 2.1.295 a `command` or `http` hook
-entry takes `"onFailure": "block"`, which blocks the action instead;
-`"continue"` is the default. The shipped managed-settings fragments do not
+entry takes `"onFailure": "block"`, which blocks the action instead, and
+from 2.1.328 an `mcp_tool` hook does too. The shipped managed-settings fragments do not
 set it, so a hook Claude Code kills at its timeout lets the prompt through
 (see [SECURITY-MODEL.md](SECURITY-MODEL.md)).
 
@@ -250,7 +311,7 @@ Anthropic sends frames with `source.application == "config-test"` when an
 admin saves or tests the endpoint, and as the circuit-breaker recovery
 probe. The server answers them like any other frame.
 
-* Recovery probes start 10 minutes after the breaker trips and repeat about
+* Recovery probes start 3 minutes after the breaker trips and repeat about
   once a minute. Automatic recovery runs only while the Inference hooks
   settings are unchanged since the trip, and rotating the signing secret
   counts as a change.

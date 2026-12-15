@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
+from .filecontent import decode_base64, file_text
 from .models import (
     MAX_LOCATOR_CHARS,
     MAX_LOCATOR_SEGMENTS,
@@ -366,6 +368,87 @@ def unknown_frame_units(frame: dict[str, Any]) -> Units:
     return out.units()
 
 
+FRAME_FILE = "file"
+# A file frame's `file` fields that describe the file rather than hold it.
+# `sensitivity_labels` holds label and tenant GUIDs.
+_FILE_META = frozenset({"media_type", "size_bytes", "sensitivity_labels"})
+
+
+@dataclass
+class FileUnits:
+    """A file frame's units, and how its content was read: `content` is
+    "scanned", "not_sent", "undecodable" or "absent", and `limited` names
+    each extraction limit that left part of the file unread."""
+
+    units: Units
+    content: str
+    limited: frozenset[str] = frozenset()
+
+
+def file_frame_units(frame: dict[str, Any]) -> FileUnits:
+    """A file frame -> ScanUnits.
+
+    The file's text (filecontent.py) is scanned as `file.content`, an
+    archive member's as `file.content.member[i]`, so a locator never holds
+    a member's name; each name is scanned as its own `#key` unit.
+    `file_name` is scanned, and every field of `file` and of the frame
+    outside the envelope that this does not know is walked whole. The
+    labels, media type and size are not scanned.
+    """
+    out = _Collector()
+    file = frame.get("file")
+    content_state = "absent"
+    limited: frozenset[str] = frozenset()
+    # Units are added last first.
+    if isinstance(file, dict):
+        content = file.get("content")
+        if isinstance(content, dict) and content.get("type") == "base64":
+            raw = decode_base64(content["data"]) if isinstance(content.get("data"), str) else None
+            if raw is None:
+                content_state = "undecodable"
+            else:
+                content_state = "scanned"
+                text = file_text(raw)
+                limited = frozenset(text.limited)
+                out.tool_content = True
+                for where, part in reversed(text.parts):
+                    out.add(f"file.content.{where}" if where else "file.content", None, part)
+                out.tool_content = False
+                for where, name in reversed(text.names):
+                    if len(name) >= MIN_KEY_CHARS:
+                        out.add(f"file.content.{where}#key", None, name)
+        elif isinstance(content, dict) and content.get("type") == "not_sent":
+            content_state = "not_sent"
+        elif content is not None:
+            _walk(out, content, "file.content", None)
+        out.add("file.file_name", None, file.get("file_name"))
+        last = len(file) - 1
+        for j, (key, value) in enumerate(reversed(file.items())):
+            if out.full():
+                break
+            if key in _FILE_META or key in ("content", "file_name"):
+                continue
+            key = str(key)
+            path = locator_key("file", key, last - j)
+            _walk(out, value, path, None)
+            if len(key) >= MIN_KEY_CHARS:
+                out.add(f"{path}#key", None, key)
+    elif file is not None:
+        _walk(out, file, "file", None)
+    last = len(frame) - 1
+    for j, (key, value) in enumerate(reversed(frame.items())):
+        if out.full():
+            break
+        if key in FRAME_ENVELOPE_KEYS or key == "file":
+            continue
+        key = str(key)
+        path = locator_key("frame", key, last - j)
+        _walk(out, value, path, None)
+        if len(key) >= MIN_KEY_CHARS:
+            out.add(f"{path}#key", None, key)
+    return FileUnits(out.units(), content_state, limited)
+
+
 # --- adapter 2: Claude Code hook payloads --------------------------------
 
 # Fields worth scanning per tool, in the order a reviewer would look at them.
@@ -402,7 +485,9 @@ def hook_units(payload: dict[str, Any]) -> Units:
             out.add(field, None, payload.get(field))
         return out.units()
 
-    if event == "PreToolUse":
+    # A skill's injected shell command has the PreToolUse input layout,
+    # `tool_name` and `tool_input.command`.
+    if event in ("PreToolUse", "PreSkillShellCommand"):
         tool_name = payload.get("tool_name")
         if not isinstance(tool_name, str):
             tool_name = None

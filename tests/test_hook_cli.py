@@ -467,6 +467,50 @@ def test_pre_tool_use_blocks_in_hook_specific_output_only():
         "permissionDecisionReason": "because"}}
 
 
+def test_a_skill_shell_command_blocks_in_the_pre_tool_use_shape():
+    assert _block("PreSkillShellCommand", "because") == {"hookSpecificOutput": {
+        "hookEventName": "PreSkillShellCommand", "permissionDecision": "deny",
+        "permissionDecisionReason": "because"}}
+
+
+def _skill_payload(command: str) -> dict:
+    return {"hook_event_name": "PreSkillShellCommand", "tool_name": "Bash",
+            "tool_input": {"command": command}, "tool_use_id": "toolu_01abc",
+            "command_name": "pr-summary", "command_source": "projectSettings",
+            "invoked_by": "user"}
+
+
+def test_a_skill_shell_command_with_a_credential_is_blocked(hook_policy):
+    """PreToolUse does not fire for a skill's injected commands. Mutation:
+    leave the event out of hook_units, which scans nothing and allows."""
+    policy = make_policy(detectors={"gitleaks": {"enabled": False, "severity": "block"}},
+                         hook={"enabled_events": ["PreSkillShellCommand"]})
+    code, out = run(_skill_payload(f"echo {FAKE_AWS_KEY}"), policy)
+    assert code == 2
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["hookEventName"] == "PreSkillShellCommand"
+    assert decision["permissionDecision"] == "deny"
+    assert FAKE_AWS_KEY not in out
+
+
+def test_a_skill_shell_command_is_scanned_only_when_enabled(hook_policy):
+    policy = make_policy(detectors={"gitleaks": {"enabled": False, "severity": "block"}},
+                         hook={"enabled_events": ["PreToolUse"]})
+    assert run(_skill_payload(f"echo {FAKE_AWS_KEY}"), policy) == (0, "")
+
+
+def test_a_skill_shell_command_s_units_are_its_tool_input():
+    units = hook_units(_skill_payload("git log --oneline"))
+    assert [(u.locator, u.text) for u in units] == [("tool_input.command", "git log --oneline")]
+
+
+def test_a_policy_may_enable_skill_shell_commands():
+    from forgd_verdict.policy import split_enabled_events
+
+    assert split_enabled_events(["PreToolUse", "PreSkillShellCommand"]) == (
+        ["PreToolUse", "PreSkillShellCommand"], [])
+
+
 def test_no_block_shape_is_guessed_for_an_unknown_event():
     with pytest.raises(ValueError, match="SomeFutureEvent"):
         _block("SomeFutureEvent", "because")

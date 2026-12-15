@@ -55,9 +55,11 @@ from ..models import (
 from ..sealing import SEALED
 
 SOURCE_INFERENCE_HOOK = "inference_hook"
-# An inference-hook record's `event`: the frame was a tool call frame, or
-# of a type the server did not recognise. A prompt frame leaves it None.
+# An inference-hook record's `event`: the frame was a tool call frame, a
+# file frame, or of a type the server did not recognise. A prompt frame
+# leaves it None.
 EVENT_TOOL_CALL = "tool_call"
+EVENT_FILE = "file"
 EVENT_OTHER = "other"
 SOURCE_COMPLIANCE_SCAN = "compliance_scan"
 # The surface of adapter 3's records of members' saved instructions. They
@@ -257,8 +259,8 @@ class VerdictRecord:
     # What we WOULD have returned, when observe mode collapsed a deny.
     shadow_action: str | None = None
     reference_id: str | None = None
-    # The frame type, for the inference hook: EVENT_TOOL_CALL, EVENT_OTHER,
-    # or None for a prompt frame and for every record written before it.
+    # The frame type, for the inference hook: EVENT_TOOL_CALL, EVENT_FILE,
+    # EVENT_OTHER, or None for a prompt frame and for every record written before it.
     event: str | None = None
     scan_ms: float | None = None
     total_ms: float | None = None

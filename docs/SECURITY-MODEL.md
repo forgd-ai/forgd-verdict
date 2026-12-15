@@ -57,6 +57,23 @@ deployment that sets nothing has this gap. The deny reason names the
 command and nothing else, and no environment variable, project setting or
 runtime override can change the section.
 
+**The hook does not see a skill's shell commands unless
+`PreSkillShellCommand` is registered.** A skill or command can run shell
+commands as it loads, and `PreToolUse` does not fire for them. The shipped
+fragments leave the event out, because Claude Code before v2.1.332 warns
+on each session about a settings file that registers it, so until a
+deployment adds it ([deploy/MDM.md](../deploy/MDM.md#skill-shell-commands-preskillshellcommand))
+those commands run unscanned.
+
+**A file frame is read as text, not parsed as its format.** The verdict
+server decodes an uploaded file and scans its text, the text inside a zip
+archive such as a `.docx`, `.xlsx` or `.pptx` included. Text compressed
+inside another format, such as a PDF's streams or a legacy binary Office
+file, is read only as far as its runs of printable characters, which
+compressed text does not leave. A file frame without content (**Send file
+content** off) has only its name scanned. See
+[PROTOCOL.md](PROTOCOL.md#file-frames).
+
 **The hook does not see a file attached with an `@` file reference.** The
 hook receives the prompt as typed. Content Claude Code attaches from an
 `@` file reference, without a Read tool call, does not pass through the

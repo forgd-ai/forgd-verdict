@@ -26,6 +26,7 @@ from ..models import (
     UNSCANNED_PREFIX,
 )
 from .base import (
+    EVENT_FILE,
     EVENT_TOOL_CALL,
     SOURCE_AGENT_SCAN,
     SOURCE_CODE_HOOK,
@@ -328,6 +329,8 @@ class Reconciliation:
     denials_without_reference: int = 0
     # Denials of a tool call frame: tool calls stopped, not a prompt.
     denials_tool_call: int = 0
+    # Denials of a file frame: an upload stopped.
+    denials_file: int = 0
     # Findings from tiers the inline path does not run at all. Reported
     # separately so the coverage the post-hoc scan adds stays visible without
     # being miscounted as an inline failure.
@@ -359,6 +362,11 @@ class Summary:
     tool_call_checks: int = 0
     tool_call_would_deny: int = 0
     tool_call_denied: int = 0
+    # The same for file frames: a file a member uploaded, checked before it
+    # was stored. Not a request either.
+    file_checks: int = 0
+    file_would_deny: int = 0
+    file_denied: int = 0
     # Members' saved instructions, scanned by adapter 3: one per member and
     # field. Their findings count; they are neither requests nor sessions.
     instructions_checked: int = 0
@@ -669,6 +677,30 @@ def build_summary(
                 surfaces[key].findings += v.findings_count
             count_findings(v, key)
             recon.live_value_hashes.update(f.excerpt_hash for f in v.findings)
+            # Anthropic records a denial of these frames too.
+            if v.request_id:
+                live_request_ids.add(v.request_id)
+            if v.reference_id:
+                live_reference_ids.add(v.reference_id)
+            continue
+        if v.source == SOURCE_INFERENCE_HOOK and v.event == EVENT_FILE:
+            pipe.observe(v, 1)
+            out.file_checks += 1
+            if v.effective_action == "deny":
+                out.file_would_deny += 1
+            if v.action == "deny":
+                out.file_denied += 1
+            out.total_findings += v.findings_count
+            key = normalize_surface(v.surface)
+            if key in surfaces:
+                surfaces[key].findings += v.findings_count
+            count_findings(v, key)
+            recon.live_value_hashes.update(f.excerpt_hash for f in v.findings)
+            # Anthropic records a denial of these frames too.
+            if v.request_id:
+                live_request_ids.add(v.request_id)
+            if v.reference_id:
+                live_reference_ids.add(v.reference_id)
             continue
         if v.surface == SURFACE_SAVED_INSTRUCTIONS:
             pipe.observe(v, 1)
@@ -805,6 +837,8 @@ def build_summary(
         recon.denial_activities += 1
         if d.event == "tool_call":
             recon.denials_tool_call += 1
+        elif d.event == "file":
+            recon.denials_file += 1
         if not d.reference_id:
             recon.denials_without_reference += 1
         if d.request_id and d.request_id in live_request_ids:

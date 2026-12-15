@@ -645,7 +645,8 @@ async def test_a_benign_tool_call_frame_allows(client):
 
 
 @pytest.mark.parametrize("frame_type, event", [
-    ("prompt", None), ("tool_call", "tool_call"), ("some_future_event", "other")])
+    ("prompt", None), ("tool_call", "tool_call"), ("file", "file"),
+    ("some_future_event", "other")])
 async def test_the_stored_record_names_a_frame_that_was_not_a_prompt(policy, frame_type,
                                                                      event):
     """Mutation: leave `event` off the row, or store an unknown type's raw

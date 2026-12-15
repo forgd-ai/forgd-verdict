@@ -42,6 +42,7 @@ from .models import (
     UNSCANNED_ARTIFACT,
     UNSCANNED_CAPPED,
     UNSCANNED_DELETED,
+    UNSCANNED_FILE,
     UNSCANNED_PARTIAL,
     Finding,
     ScanUnit,
@@ -1356,6 +1357,7 @@ _UNREAD_PARTS = {
     UNSCANNED_ARTIFACT: "an artifact could not be fetched to scan",
     UNSCANNED_DELETED: "it was deleted before its messages could be read",
     UNSCANNED_PARTIAL: "only part of its history could be read",
+    UNSCANNED_FILE: "part of the file could not be read",
 }
 
 
@@ -1371,8 +1373,9 @@ def decide(findings: Sequence[Finding], policy: Policy,
     shipped policy, where no blocking detector sits in T2.
 
     UNSCANNED_ARTIFACT in `dropped` is an artifact no detector saw,
-    UNSCANNED_DELETED a deleted chat whose messages could not be read, and
-    UNSCANNED_PARTIAL a history read only in part. Each counts as every
+    UNSCANNED_DELETED a deleted chat whose messages could not be read,
+    UNSCANNED_PARTIAL a history read only in part, and UNSCANNED_FILE a
+    file frame's file read only in part. Each counts as every
     tier dropped: under `deny` it denies whenever the policy has a blocking
     detector.
 

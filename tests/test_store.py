@@ -221,6 +221,23 @@ def test_a_tool_call_denial_is_counted_and_an_absent_event_is_a_prompt():
     assert recon.denials_tool_call == 1
 
 
+@pytest.mark.parametrize("event", ["tool_call", "file"])
+def test_a_tool_call_or_file_denial_joins_to_its_verdict(event):
+    """Their verdicts leave the request totals, but Anthropic records a
+    denial of them too. Mutation: collect ids from prompt verdicts only,
+    which leaves every such denial unmatched."""
+    recon = build_summary(
+        [rec(action="deny", event=event, request_id="req_t", reference_id="fv_t_01"),
+         rec(action="deny", event=event, reference_id="fv_t_02")],
+        [DenialRecord("a1", "2026-09-17T10:00:00Z", request_id="req_t", event=event),
+         DenialRecord("a2", "2026-09-17T10:00:00Z", reference_id="fv_t_02", event=event)],
+    ).reconciliation
+    assert (recon.joined_by_request_id, recon.joined_by_reference) == (1, 1)
+    assert recon.denials_unmatched == 0
+    assert (recon.denials_tool_call, recon.denials_file) == (
+        (2, 0) if event == "tool_call" else (0, 2))
+
+
 def test_a_denial_stored_before_request_id_and_event_reads_back():
     old = json.dumps({"activity_id": "a1", "created_at": "2026-09-17T10:00:00Z",
                       "reference_id": "fv_x_01", "schema_version": 1})
@@ -1541,6 +1558,22 @@ def test_a_tool_call_verdict_is_not_a_request_but_its_findings_count():
     assert s.total_findings == 1 and s.distinct_values == 1
     assert "toolhash" in s.reconciliation.live_value_hashes
     assert [r.requests for r in s.surfaces] == [1]
+
+
+def test_a_file_verdict_is_not_a_request_but_its_findings_count():
+    """Mutation: count a file check as a prompt, or drop its findings."""
+    from forgd_verdict.store.base import EVENT_FILE
+
+    prompt = rec(total_ms=40.0)
+    upload = rec(action="deny", total_ms=900.0, event=EVENT_FILE,
+                 findings=[FindingRow("regex:aws-access-key", "block", "m", "filehash")])
+    s = build_summary([prompt, upload])
+    assert (s.total_requests, s.live_requests) == (1, 1)
+    assert (s.file_checks, s.file_would_deny, s.file_denied) == (1, 1, 1)
+    assert s.tool_call_checks == 0
+    assert s.would_deny == 0 and s.latency["max"] == 40.0
+    assert s.total_findings == 1
+    assert "filehash" in s.reconciliation.live_value_hashes
 
 
 def test_only_the_inference_hook_s_tool_call_records_are_set_apart():

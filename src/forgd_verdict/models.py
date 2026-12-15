@@ -202,6 +202,10 @@ UNSCANNED_DELETED = "unscanned:deleted"
 # The entry the Managed Agents pass adds when a session's history could not
 # be paged to its end, so only the events read were scanned.
 UNSCANNED_PARTIAL = "unscanned:partial"
+# The entry the server adds when part of a file frame's file was not read:
+# an extraction limit stopped it, a member was encrypted or damaged, or the
+# content was not valid base64 (filecontent.py).
+UNSCANNED_FILE = "unscanned:file"
 # Entries that say part or all of an item's content was not read by any
 # detector. Every one starts with UNSCANNED_PREFIX.
 UNSCANNED_PREFIX = "unscanned:"

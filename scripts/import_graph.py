@@ -55,7 +55,7 @@ SHARED = {
 # Every top-level name under the package root must appear here.
 LAYERS = {
     0: ("models", "budget", "normalize", "azure_auth", "applog", "entitlements", "fsmode",
-        "orgregistry", "_hookenv", "safehttp", "sealing"),
+        "orgregistry", "_hookenv", "safehttp", "sealing", "filecontent"),
     1: ("core", "policy", "extract", "cache", "detectors", "overrides_signing",
         "plugins"),
     2: ("store", "behaviour", "lockout", "lockout_evidence", "overrides", "metadata"),
