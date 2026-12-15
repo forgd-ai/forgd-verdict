@@ -148,7 +148,7 @@ def test_a_hyperlink_target_in_an_attribute_is_read():
 
 
 def test_attribute_values_keep_their_entities_resolved():
-    assert xml_attributes('<a v="x&amp;y-long-value"/>') == "x&y-long-value"
+    assert xml_attributes('<a v="x&amp;y-long-value"/>') == 'v="x&y-long-value"'
 
 
 def test_an_embedded_workbook_is_read():
@@ -160,7 +160,7 @@ def test_an_embedded_workbook_is_read():
 
 
 def test_archives_past_the_depth_limit_are_not_read(monkeypatch):
-    monkeypatch.setattr(filecontent, "MAX_ZIP_DEPTH", 2)
+    monkeypatch.setattr(filecontent, "MAX_DEPTH", 2)
     deepest = _zip({"a.txt": KEY_LINE})
     raw = _zip({"b.zip": _zip({"c.zip": deepest})})
     text = file_text(raw)
@@ -322,3 +322,112 @@ async def test_a_file_read_in_part_denies_under_on_tier_dropped_deny(tmp_path, m
     assert verdict["action"] == "deny"
     assert "part of the file could not be read" in verdict["deny_reason"]
     assert counters["file_content_limited"] == 1
+
+
+# -- review cases ------------------------------------------------------
+
+
+async def test_a_large_clean_file_is_read_whole_and_allowed(policy):
+    """Text past the unit size limit was `unscanned:oversize`, which denies
+    whenever a detector is at block, so every large CSV was denied.
+    Mutation: add a part as one unit."""
+    row = "2026-12-01,widget,42,ok,quarterly totals for the region\n"
+    raw = (row * (7 * 1024 * 1024 // len(row))).encode()
+    rows: list = []
+    _, verdict, _ = await _post(policy, file_frame(b64(raw)), rows)
+    assert verdict["action"] == "allow"
+    assert not rows[0][0].get("tiers_dropped")
+
+
+async def test_a_credential_across_a_chunk_cut_is_found(policy):
+    from forgd_verdict.extract import FILE_CHUNK_CHARS, FILE_CHUNK_OVERLAP
+
+    head = "x" * (FILE_CHUNK_CHARS - FILE_CHUNK_OVERLAP - 10)
+    raw = (head + "\n" + KEY_LINE + "\n" + "y" * FILE_CHUNK_CHARS).encode()
+    _, verdict, _ = await _post(policy, file_frame(b64(raw)))
+    assert verdict["action"] == "deny"
+
+
+def test_utf16_text_in_a_binary_is_read():
+    """Word 97 stores a .doc's text as UTF-16LE."""
+    raw = b"\xd0\xcf\x11\xe0" + b"\x00" * 64 + KEY_LINE.encode("utf-16-le") + b"\x00\x00\xff"
+    assert KEY_LINE in _texts(raw)
+
+
+def test_a_utf16_xml_member_without_a_byte_order_mark_is_read():
+    xml = f'<?xml version="1.0" encoding="UTF-16"?><w:p><w:t>{KEY_LINE}</w:t></w:p>'
+    assert KEY_LINE in _texts(_zip({"word/document.xml": xml.encode("utf-16-le")}))
+
+
+def test_an_xml_member_in_a_declared_encoding_joins_its_runs():
+    xml = (f'<?xml version="1.0" encoding="windows-1252"?><w:p><w:t>caf\xe9 '
+           f"{KEY_LINE[:-6]}</w:t><w:t>{KEY_LINE[-6:]}</w:t></w:p>").encode("cp1252")
+    assert KEY_LINE in _texts(_zip({"word/document.xml": xml}))
+
+
+def test_a_zip_after_other_bytes_is_read():
+    stub = b"#!/bin/sh\necho installing\nexit 0\n"
+    text = _texts(stub + _zip({"payload/config.txt": KEY_LINE}))
+    assert KEY_LINE in text and "echo installing" in text
+
+
+def test_a_gzip_stream_is_read():
+    import gzip
+
+    assert KEY_LINE in _texts(gzip.compress(KEY_LINE.encode()))
+
+
+def test_text_in_an_xml_comment_is_read():
+    xml = f'<?xml version="1.0"?><config><!-- old: {KEY_LINE} --><a/></config>'
+    assert KEY_LINE in _texts(_zip({"app/config.xml": xml}))
+
+
+def test_a_text_member_that_starts_like_markup_is_read_whole():
+    """Only a member named as XML, or one with an XML declaration, has its
+    markup removed. Mutation: treat any member starting `<` as XML."""
+    readme = f"<!-- generated -->\n# Setup\n<{FAKE_AWS_KEY}>\n"
+    assert FAKE_AWS_KEY in _texts(_zip({"README.md": readme}))
+
+
+def test_an_attribute_keeps_its_name():
+    assert xml_attributes('<conn password="hunter2-but-longer"/>') == \
+        'password="hunter2-but-longer"'
+
+
+def test_reading_stops_at_the_time_limit(monkeypatch):
+    monkeypatch.setattr(filecontent, "MAX_SECONDS", -1.0)
+    text = file_text(_zip({"a.txt": KEY_LINE}))
+    assert "time_limit" in text.limited and not text.parts
+
+
+def test_reading_stops_at_the_text_limit(monkeypatch):
+    monkeypatch.setattr(filecontent, "MAX_TEXT_CHARS", 100)
+    text = file_text(_zip({"a.txt": "a" * 80, "b.txt": "b" * 80, "c.txt": "c" * 80}))
+    assert "text_limit" in text.limited
+    assert sum(len(p) for _, p in text.parts) == 100
+
+
+def test_numeric_references_past_the_limit_are_left_and_reported(monkeypatch):
+    monkeypatch.setattr(filecontent, "MAX_NUMERIC_REFS", 3)
+    limited: set[str] = set()
+    assert xml_text("<t>&#65;&#66;</t>", limited) == "AB" and not limited
+    assert xml_text("<t>&#65;&#66;&#67;&#68;</t>", limited) == "&#65;&#66;&#67;&#68;"
+    assert limited == {"entity_limit"}
+
+
+@pytest.mark.parametrize("unit", ["ab&lt;p&gt;", "&lt;p&gt;x\n", "<w:r><w:t>x</w:t></w:r>"])
+def test_a_small_archive_of_dense_markup_stays_within_time_and_memory(unit):
+    """A 90 KB .docx inflating to 60 MiB of markup took ten seconds and
+    held 1.9 GB. Scaled to 16 MiB here."""
+    import time
+    import tracemalloc
+
+    raw = _zip({"word/document.xml": unit * (16 * 1024 * 1024 // len(unit))})
+    tracemalloc.start()
+    started = time.perf_counter()
+    file_text(raw)
+    elapsed = time.perf_counter() - started
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert elapsed < filecontent.MAX_SECONDS + 1.5
+    assert peak < 200 * 1024 * 1024

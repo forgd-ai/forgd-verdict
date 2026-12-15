@@ -67,10 +67,13 @@ those commands run unscanned.
 
 **A file frame is read as text, not parsed as its format.** The verdict
 server decodes an uploaded file and scans its text, the text inside a zip
-archive such as a `.docx`, `.xlsx` or `.pptx` included. Text compressed
-inside another format, such as a PDF's streams or a legacy binary Office
-file, is read only as far as its runs of printable characters, which
-compressed text does not leave. A file frame without content (**Send file
+archive such as a `.docx`, `.xlsx` or `.pptx` and inside a gzip stream
+included, and a legacy `.doc`'s UTF-16 text. Text compressed inside
+another format, such as a PDF's streams, is read only as far as its runs
+of printable characters, which compressed text does not leave. A file
+padded past the read limits (2,000 members, 64 MiB inflated, 32 Mi
+characters, 3 seconds) is scanned in part and records `unscanned:file`,
+which denies only under `server.on_tier_dropped: deny`. A file frame without content (**Send file
 content** off) has only its name scanned. See
 [PROTOCOL.md](PROTOCOL.md#file-frames).
 

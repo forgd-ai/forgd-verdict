@@ -359,7 +359,10 @@ event registered but not enabled scans nothing.
 ]
 ```
 
-A block stops that command, and the skill loads without its output.
+A block stops that command, and the skill loads without its output. The
+hooks docs suggest `"onFailure": "block"` on this event, so a hook that
+fails or times out stops the command; like the shipped fragments' other
+entries, this one leaves it unset, and a failure lets the command run.
 
 ## Keeping sensitive files out of Claude's reads
 

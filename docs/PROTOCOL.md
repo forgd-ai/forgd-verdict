@@ -89,31 +89,41 @@ The server decodes `content.data` and reads the file as text:
 
 * A file that decodes as UTF-8, or as UTF-16 with a byte order mark, is
   scanned whole.
+* A gzip stream is inflated and its content read the same way.
 * A zip archive, which is what a `.docx`, `.xlsx` or `.pptx` is, is read
-  member by member. An XML member is scanned twice: as its character data
-  with the markup removed, so text split across runs is joined, and as its
-  attribute values of at least 9 characters, where hyperlink targets and
-  document properties sit. A zip inside it, such as an embedded workbook,
-  is read the same way, three archives deep. Pictures, media and fonts
-  are skipped, and any other member is scanned as its runs of printable
-  text.
-* Any other file is scanned as its runs of at least 8 printable ASCII
-  characters, as `strings` prints them. Text compressed inside another
+  member by member, whatever bytes come before it. An XML member (named
+  `.xml`, `.rels`, `.vml`, `.xhtml` or `.svg`, or starting with an XML
+  declaration, in UTF-8, UTF-16 or the encoding it declares) is scanned
+  twice: as its character data and comment text with the markup removed,
+  so text split across runs is joined, and as its attributes with values
+  of at least 9 characters, as `name="value"` lines, where hyperlink
+  targets and document properties sit. An archive inside it, such as an
+  embedded workbook, is read the same way, three deep. Pictures, media
+  and fonts are skipped, a text member is scanned whole, and any other
+  member is scanned as its runs of printable text.
+* Any other file, a legacy `.doc` included, is scanned as its runs of at
+  least 8 printable ASCII characters, read as bytes and as UTF-16LE, as
+  `strings` and `strings -el` print them. Text compressed inside another
   format, such as a PDF's streams, is not extracted.
 
-An archive is read to at most 2,000 members and 64 MiB inflated. A member
-that is encrypted or damaged, a limit that stops the read, and content
-that is not valid base64 are counted as `file_content_limited` or
-`file_content_undecodable` and add `unscanned:file` to the record's
-`tiers_dropped`, which denies only under `server.on_tier_dropped: deny`.
-Text over the scan size limit is `unscanned:oversize`, as in a prompt,
-and denies whenever a detector is at `block`. A frame without content is
-counted as `file_content_not_sent` and scans only `file_name`.
+Text longer than a quarter of the scan size limit is scanned in
+overlapping pieces, so a large file is read whole rather than marked
+over the limit.
+
+A file is read to at most 2,000 archive members, 64 MiB inflated, 32 Mi
+characters of text and 3 seconds. A member that is encrypted or damaged,
+a limit that stops the read, more than 200,000 numeric character
+references in one member, and content that is not valid base64 are
+counted as `file_content_limited` or `file_content_undecodable` and add
+`unscanned:file` to the record's `tiers_dropped`, which denies only under
+`server.on_tier_dropped: deny`. A frame without content is counted as
+`file_content_not_sent` and scans only `file_name`.
 
 The unit locators are `file.content`, `file.content.member[i]` (and
-`.attrs`) for an archive's i-th member, and `file.file_name`. A member's
-name is scanned as `file.content.member[i]#key` and never written into a
-locator.
+`.attrs`) for an archive's i-th member, `.gz` for a gzip stream's
+content, `.chunk[k]` for the pieces of a long text, and `file.file_name`.
+A member's name is scanned as `file.content.member[i]#key` and never
+written into a locator.
 
 ---
 

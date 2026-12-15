@@ -369,6 +369,19 @@ def unknown_frame_units(frame: dict[str, Any]) -> Units:
 
 
 FRAME_FILE = "file"
+# A file's text is scanned in pieces of at most FILE_CHUNK_CHARS characters,
+# each starting FILE_CHUNK_OVERLAP characters before the last one ended, so
+# a credential across a cut is whole in one of them. Four bytes a character
+# at most keeps a piece within MAX_UNIT_BYTES, so none is cut short.
+FILE_CHUNK_CHARS = MAX_UNIT_BYTES // 4
+FILE_CHUNK_OVERLAP = 1024
+
+
+def _chunks(text: str) -> list[str]:
+    if len(text) <= FILE_CHUNK_CHARS:
+        return [text]
+    step = FILE_CHUNK_CHARS - FILE_CHUNK_OVERLAP
+    return [text[i:i + FILE_CHUNK_CHARS] for i in range(0, len(text) - FILE_CHUNK_OVERLAP, step)]
 # A file frame's `file` fields that describe the file rather than hold it.
 # `sensitivity_labels` holds label and tenant GUIDs.
 _FILE_META = frozenset({"media_type", "size_bytes", "sensitivity_labels"})
@@ -390,7 +403,9 @@ def file_frame_units(frame: dict[str, Any]) -> FileUnits:
 
     The file's text (filecontent.py) is scanned as `file.content`, an
     archive member's as `file.content.member[i]`, so a locator never holds
-    a member's name; each name is scanned as its own `#key` unit.
+    a member's name; each name is scanned as its own `#key` unit. A part
+    over FILE_CHUNK_CHARS is scanned as overlapping `.chunk[k]` units, so
+    a large file is read whole rather than over the unit size limit.
     `file_name` is scanned, and every field of `file` and of the frame
     outside the envelope that this does not know is walked whole. The
     labels, media type and size are not scanned.
@@ -412,7 +427,13 @@ def file_frame_units(frame: dict[str, Any]) -> FileUnits:
                 limited = frozenset(text.limited)
                 out.tool_content = True
                 for where, part in reversed(text.parts):
-                    out.add(f"file.content.{where}" if where else "file.content", None, part)
+                    base = f"file.content.{where}" if where else "file.content"
+                    pieces = _chunks(part)
+                    if len(pieces) == 1:
+                        out.add(base, None, part)
+                        continue
+                    for k in reversed(range(len(pieces))):
+                        out.add(f"{base}.chunk[{k}]", None, pieces[k])
                 out.tool_content = False
                 for where, name in reversed(text.names):
                     if len(name) >= MIN_KEY_CHARS:
