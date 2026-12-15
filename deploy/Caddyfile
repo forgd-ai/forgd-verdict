@@ -31,9 +31,9 @@ verdict.example.com {
 	# prompts get 503 while it is full (docs/SERVER.md#memory). Off here
 	# because a stale range fails every governed prompt: check Anthropic's
 	# published IP addresses before uncommenting, and when they change.
-	# That block carries Anthropic egress beyond Inference hooks, so it is
-	# never a substitute for signature verification.
-	# @not_anthropic not remote_ip 160.79.106.0/24
+	# Those blocks carry Anthropic egress beyond Inference hooks, so they
+	# are never a substitute for signature verification.
+	# @not_anthropic not remote_ip 160.79.104.0/21 153.61.216.0/21
 	# respond @not_anthropic 403
 
 	# /healthz stays public: scripts/verify_deployment.sh reads it from

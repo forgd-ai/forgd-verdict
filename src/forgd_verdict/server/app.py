@@ -43,14 +43,22 @@ from ..core import (
     with_left_out,
 )
 from ..detectors.gitleaks import HEALTHZ_TIMEOUT_S, daemon_state, livez
-from ..extract import frame_units, unknown_frame_units
+from ..extract import FRAME_FILE, file_frame_units, frame_units, unknown_frame_units
 from ..metadata import MetadataGuard
-from ..models import ACTION_ALLOW, ACTION_DENY, Verdict, dedupe_findings, load_json, pseudonym
+from ..models import (
+    ACTION_ALLOW,
+    ACTION_DENY,
+    UNSCANNED_FILE,
+    Verdict,
+    dedupe_findings,
+    load_json,
+    pseudonym,
+)
 from ..orgregistry import publish_registry
 from ..overrides import KEY_MODE, cold, reader_for, readiness
 from ..plugins import loaded_distributions
 from ..policy import Policy, load_policy, warn_unset_credentials
-from ..store.base import EVENT_OTHER, EVENT_TOOL_CALL
+from ..store.base import EVENT_FILE, EVENT_OTHER, EVENT_TOOL_CALL
 from ..store.sink import StoreSink
 from .archive import FrameArchive
 from .idempotency import VerdictStore
@@ -337,16 +345,24 @@ class VerdictServer:
         source_app = _source_application(frame)
         frame_type = frame.get("type")
 
-        # 6. A tool call frame, and an unrecognized event type, is scanned
-        #    whole and decided like a prompt. A tool call frame holds only the
-        #    assistant message with the calls, so the session cache and the
-        #    transcript checks, which read a transcript, do not apply.
-        whole = frame_type != "prompt"
-        unknown = whole and frame_type != FRAME_TOOL_CALL
+        # 6. A tool call frame, a file frame and an unrecognized event type
+        #    are scanned whole and decided like a prompt. A tool call frame
+        #    holds only the assistant message with the calls, and a file
+        #    frame only the file, so the session cache and the transcript
+        #    checks, which read a transcript, do not apply.
+        unknown = False
         if frame_type == FRAME_TOOL_CALL:
             self.metrics.bump("tool_call_frames")
-        elif unknown:
+            scanner = self._scan_whole
+        elif frame_type == FRAME_FILE:
+            self.metrics.bump("file_frames")
+            scanner = self._scan_file
+        elif frame_type != "prompt":
+            unknown = True
             self.metrics.bump("unknown_frame_type")
+            scanner = self._scan_whole
+        else:
+            scanner = self._scan
 
         # 7. Scan + decide, off the event loop so a gitleaks subprocess or a
         #    multi-megabyte regex pass doesn't stall concurrent verdicts.
@@ -354,8 +370,7 @@ class VerdictServer:
         mode = self.mode
         try:
             result = await asyncio.to_thread(
-                self._scan_flagged, self._scan_whole if whole else self._scan,
-                frame, budget)
+                self._scan_flagged, scanner, frame, budget)
             result.detectors_skipped = with_left_out(result.detectors_skipped, self.left_out)
             verdict = decide(result.findings, self.policy,
                              dropped=result.detectors_skipped)
@@ -536,6 +551,27 @@ class VerdictServer:
             len(messages) if isinstance(messages, list) else 0)
         return result
 
+    def _scan_file(self, frame: dict, budget: Budget):
+        """A file frame: the file's text and name (extract.file_frame_units).
+        A frame without content, or with content that does not decode,
+        scans what it has and is counted; neither denies by itself."""
+        units = file_frame_units(frame)
+        if units.content == "not_sent":
+            self.metrics.bump("file_content_not_sent")
+        elif units.content == "undecodable":
+            self.metrics.bump("file_content_undecodable")
+            self.log.warning("file frame content is not valid base64")
+        if units.limited:
+            self.metrics.bump("file_content_limited")
+            self.log.warning("file frame content read in part",
+                             extra={"fields": {"limits": sorted(units.limited)}})
+        result = scan(units.units, self.detectors, budget, self._sealer(frame))
+        result.messages_total = result.messages_scanned = 0
+        if units.limited or units.content == "undecodable":
+            result.detectors_skipped = with_left_out(result.detectors_skipped,
+                                                     [UNSCANNED_FILE])
+        return result
+
     def _scan(self, frame: dict, budget: Budget):
         messages = frame.get("messages")
         if not isinstance(messages, list):
@@ -678,7 +714,7 @@ class VerdictServer:
             row_for_store["reference_id"] = verdict.reference_id
         frame_type = frame.get("type")
         if frame_type != "prompt":
-            row_for_store["event"] = (EVENT_TOOL_CALL if frame_type == EVENT_TOOL_CALL
+            row_for_store["event"] = (frame_type if frame_type in (EVENT_TOOL_CALL, EVENT_FILE)
                                       else EVENT_OTHER)
         self.sink.submit(row_for_store, list(verdict.findings) if verdict else [])
         self.metrics.record(

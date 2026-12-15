@@ -436,6 +436,12 @@ and gitleaks contracts and the `config-test` probe):
   assistant message with one `tool_use` block per call, and one verdict
   covers every call in it. It is scanned whole, as below, without the
   session cache or the transcript checks, and counted as `tool_call_frames`.
+* `type: "file"` → a file a member uploads, sent with **Check files** on.
+  The file in `file.content.data` is decoded and its text scanned,
+  members of a zip archive such as a `.docx` or `.xlsx` included, with
+  `file_name`; the labels, media type and size are not. It is counted as
+  `file_frames` and recorded with `event: file`
+  ([PROTOCOL.md](PROTOCOL.md#file-frames)).
 * Unknown top-level `type`, or none → answered with 200, never refused for
   being unknown.
   The frame is scanned whole: `messages` as a transcript when it is a

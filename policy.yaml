@@ -275,6 +275,11 @@ hook:
     # listed here scans nothing.
     - UserPromptExpansion
     - PreToolUse
+    # PreSkillShellCommand, a shell command a skill injects as it loads,
+    # which PreToolUse does not see, is scanned when listed here and
+    # registered in the managed settings. Claude Code before v2.1.332
+    # warns on every session about a settings file that registers it, so
+    # it is left out of both here; deploy/MDM.md adds it.
   # Expansion control: refuse a UserPromptExpansion by the command it names,
   # before any scan. A match in `deny` blocks, then a match in `allow`
   # passes, then `default` decides. A rule sets one or more of

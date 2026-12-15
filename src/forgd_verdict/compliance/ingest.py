@@ -166,8 +166,9 @@ def activity_to_denial(
 
 # The session endpoint families. `local` and `remote` are different
 # populations, not two views of one: `local` holds office agents, Cowork
-# and Claude Code sessions, `remote` holds Cowork remote ones, and they do
-# not overlap.
+# and Claude Code sessions, `remote` holds Cowork remote ones, Claude Tag
+# sessions on a self-hosted runner pool and the new projects experience
+# (`product_surface` `claude_projects`), and they do not overlap.
 #
 # Both by default. Scanning `local` only leaves every remote session
 # invisible to every run, and the coverage matrix reports the gap as an

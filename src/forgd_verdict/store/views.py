@@ -73,6 +73,9 @@ def summary_payload(s: Summary, window: str) -> dict[str, Any]:
         "tool_call_checks": s.tool_call_checks,
         "tool_call_would_deny": s.tool_call_would_deny,
         "tool_call_denied": s.tool_call_denied,
+        "file_checks": s.file_checks,
+        "file_would_deny": s.file_would_deny,
+        "file_denied": s.file_denied,
         "instructions_checked": s.instructions_checked,
         "instructions_detected": s.instructions_detected,
         "scanned_sessions": s.scanned_sessions,
@@ -133,6 +136,7 @@ def summary_payload(s: Summary, window: str) -> dict[str, Any]:
             "denials_unmatched": s.reconciliation.denials_unmatched,
             "denials_without_reference": s.reconciliation.denials_without_reference,
             "denials_tool_call": s.reconciliation.denials_tool_call,
+            "denials_file": s.reconciliation.denials_file,
         },
     }
 

@@ -25,7 +25,13 @@ from urllib.parse import urlencode
 
 from ..models import DEVICE_ID, NO_CONTENT_READ
 from ..orgregistry import KIND_WORKSPACE, partition_kind
-from ..store.base import EVENT_TOOL_CALL, WRITER_INTAKE_TOKEN, is_fleet_partition, writer_class
+from ..store.base import (
+    EVENT_FILE,
+    EVENT_TOOL_CALL,
+    WRITER_INTAKE_TOKEN,
+    is_fleet_partition,
+    writer_class,
+)
 from ..store.query import (
     Summary,
     families,
@@ -1048,7 +1054,10 @@ def _overview_body(summary: Summary, link, *, points, surfaces, sink, empty_stor
               "Inference hooks"
               + (f" &middot; {summary.tool_call_checks:,} tool call checks, "
                  f"{summary.tool_call_would_deny:,} would deny"
-                 if summary.tool_call_checks else ""),
+                 if summary.tool_call_checks else "")
+              + (f" &middot; {summary.file_checks:,} file checks, "
+                 f"{summary.file_would_deny:,} would deny"
+                 if summary.file_checks else ""),
               href=link(source="inference_hook", kind="prompt")
               if summary.live_requests else None, icon="chat"),
         _stat("Sessions audited",
@@ -1313,9 +1322,9 @@ KINDS = {
 
 def _of_kind(r, kind: str) -> bool:
     if kind == "prompt":
-        return r.source == "inference_hook" and r.event != EVENT_TOOL_CALL
+        return r.source == "inference_hook" and r.event not in (EVENT_TOOL_CALL, EVENT_FILE)
     if kind == "inline":
-        return r.is_inline and r.event != EVENT_TOOL_CALL
+        return r.is_inline and r.event not in (EVENT_TOOL_CALL, EVENT_FILE)
     if kind == "audit":
         return r.source in ("compliance_scan", "managed_scan")
     if kind == "detected":
@@ -1572,7 +1581,9 @@ def _reconciliation_aside(recon) -> str:
                  f"{recon.joined_by_request_id + recon.joined_by_reference:,}",
                  f"of {recon.denial_activities:,} activity records"
                  + (f" · {recon.denials_tool_call:,} of tool calls"
-                    if recon.denials_tool_call else ""))
+                    if recon.denials_tool_call else "")
+                 + (f" · {recon.denials_file:,} of files"
+                    if recon.denials_file else ""))
         + _recon_note(recon)
         + "</div></section>"
     )
@@ -1883,6 +1894,9 @@ def render_events(records, source: str = "all", action: str = "all",
             # The verdict covered the tool calls in a model response, not a
             # prompt.
             shadow += ' <span class="act shadow">(tool calls)</span>'
+        elif r.event == EVENT_FILE:
+            # The verdict covered an uploaded file, not a prompt.
+            shadow += ' <span class="act shadow">(file)</span>'
         msgs = ("not read" if any(m in r.tiers_dropped for m in NO_CONTENT_READ)
                 else f"{_count_cell(r.messages_scanned)}/{_count_cell(r.messages_total)}")
         n = weight(r)

@@ -2009,6 +2009,9 @@ HOOK_BLOCK_SHAPES = {
     "UserPromptExpansion": "top",
     "PreToolUse": "tool",
     "PostToolUse": "top",
+    # A skill's injected shell command, which PreToolUse does not see.
+    # Blocks in the PreToolUse shape.
+    "PreSkillShellCommand": "tool",
 }
 
 
