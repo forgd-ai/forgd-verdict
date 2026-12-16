@@ -47,7 +47,7 @@ _SET = {
     "shadow_action": "deny", "reference_id": "ABC123", "event": "tool_call",
     "scan_ms": 1.5, "total_ms": 2.5,
     "cache_hit": True, "budget_exceeded": True, "tiers_dropped": ["gitleaks"],
-    "build": "0.46.0", "tally": 7, "findings_count": 1,
+    "build": "0.46.0", "tally": 7, "link_keys": ["0123456789ab"], "findings_count": 1,
     "findings": [FindingRow("regex:aws-access-key", "block", "cmd", "h1")],
     "schema_version": 1, "observed_at": "2026-10-01T00:00:00Z",
 }

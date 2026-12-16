@@ -28,6 +28,13 @@ platform.claude.com/docs/en/manage-claude/compliance-api,
       Returns the chat plus a `chat_messages` array. Each message has
       `content` blocks, and optionally `files`, `generated_files` and
       `artifacts` -- each of which can be null.
+      Checked again 2026-12-16 against an organization with unified Chat
+      and Cowork on: blocks are `text`, `tool_use` (with `integration_name`
+      and `mcp_server_url`) and `tool_result`, each with `truncated`, and a
+      tool block is truncated with no parameter to raise the cap. A unified
+      conversation is also a `cowork_remote` session, which shares the
+      chat's `tool_use` ids; remote transcripts carry `control` messages
+      and blocks.
 
 Auth is `x-api-key` with a Compliance Access Key; the session endpoints
 reject Admin API keys with 403. `anthropic-version` is required on every

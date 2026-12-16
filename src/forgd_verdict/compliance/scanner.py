@@ -30,7 +30,14 @@ from ..core import decide, left_out_tiers, scan, with_left_out
 from ..extract import artifact_units, chat_units, compliance_units
 from ..fsmode import write_private
 from ..metadata import MetadataGuard
-from ..models import ACTION_DENY, UNSCANNED_ARTIFACT, UNSCANNED_DELETED, Finding, pseudonym
+from ..models import (
+    ACTION_DENY,
+    UNSCANNED_ARTIFACT,
+    UNSCANNED_DELETED,
+    Finding,
+    digest,
+    pseudonym,
+)
 from ..policy import Policy, state_key
 from ..store.base import SURFACE_SAVED_INSTRUCTIONS
 from .client import ComplianceClient, ComplianceError
@@ -89,6 +96,8 @@ class ChatReport:
     # Failed fetches other than a 404; these hold the chat cursor.
     artifacts_retryable: int = 0
     scan_ms: float = 0.0
+    # See `link_keys`.
+    link_keys: list[str] = field(default_factory=list)
     budget_exceeded: bool = False
     tiers_dropped: list[str] = field(default_factory=list)
     # The org the chat is filed under; see `ComplianceScanner.tenant_of`.
@@ -129,6 +138,8 @@ class SessionReport:
     tiers_dropped: list[str] = field(default_factory=list)
     # The org the session is filed under; see `ComplianceScanner.tenant_of`.
     org_id: str = ""
+    # See `link_keys`. Remote sessions only.
+    link_keys: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -164,6 +175,32 @@ class InstructionsReport:
 
 
 log = logging.getLogger("forgd_verdict.compliance")
+
+# A unified Chat and Cowork conversation is returned as a chat and as a
+# Cowork remote session, which share their `tool_use` ids. A link key is the
+# start of a salted digest of one id; `store.query.merge_linked` counts two
+# records whose keys intersect as one. Each record keeps its smallest keys,
+# so records that share ids tend to keep the same ones: a session up to
+# SESSION_LINK_KEYS, a chat up to CHAT_LINK_KEYS.
+LINK_KEY_CHARS = 12
+CHAT_LINK_KEYS = 16
+SESSION_LINK_KEYS = 2000
+
+
+def tool_use_ids(messages: Any) -> Iterator[str]:
+    """The `id` of every `tool_use` block in a list of messages."""
+    for message in _list(messages):
+        if not isinstance(message, dict):
+            continue
+        for block in _list(message.get("content")):
+            if (isinstance(block, dict) and block.get("type") == "tool_use"
+                    and isinstance(block.get("id"), str) and block["id"]):
+                yield block["id"]
+
+
+def link_keys(ids: Any, salt: str, limit: int) -> list[str]:
+    """The `limit` smallest link keys of `ids`, sorted."""
+    return sorted({digest(i, salt)[:LINK_KEY_CHARS] for i in ids})[:limit]
 
 
 class State:
@@ -590,6 +627,8 @@ class ComplianceScanner:
             scan_ms=elapsed,
             budget_exceeded=bool(result.budget_exceeded),
             tiers_dropped=list(result.detectors_skipped or []),
+            link_keys=(link_keys(tool_use_ids(messages), self.policy.hash_salt,
+                                 SESSION_LINK_KEYS) if family == "remote" else []),
         )
         self._flag(session_id, report.product_surface, report.user_id, messages)
         self._sessions_seen.add(session_id)
@@ -819,6 +858,8 @@ class ComplianceScanner:
             scan_ms=elapsed,
             budget_exceeded=bool(result.budget_exceeded),
             tiers_dropped=dropped,
+            link_keys=link_keys(tool_use_ids(full.get("chat_messages")),
+                                self.policy.hash_salt, CHAT_LINK_KEYS),
         )
 
     # -- saved instructions -------------------------------------------------

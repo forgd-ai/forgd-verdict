@@ -310,6 +310,27 @@ The summary counts `instructions_scanned` and `instructions_with_findings`.
 | `/apps/artifacts/{version}/content` | code and markdown Claude generated in a chat |
 | `/organizations/{org_uuid}/user_preferences` | members' saved instructions (beta) |
 
+### Unified Chat and Cowork conversations
+
+A conversation in unified Chat and Cowork is returned twice: as a chat from
+`/apps/chats` and as a Cowork remote session from `/apps/sessions/remote`.
+Neither names the other, and neither holds all of it. The chat endpoint
+truncates tool input and output and takes no size parameter, and a
+subagent's tool calls are in the session only. Some of the chat's own tool
+calls and text can be missing from the session. Both are scanned.
+
+Each record of a chat or a remote session carries `link_keys`: short salted
+digests of the conversation's `tool_use` ids. The two copies share those
+ids. The summary counts a chat and a remote session of the same org and
+member whose keys intersect as one Cowork session, with each detector and
+value found in either copy counted once. A chat keeps at most its 16
+smallest keys and a session its 2,000 smallest, so a chat whose tool calls
+fall outside a very long session's kept keys is counted twice.
+
+The Compliance API returns neither the files that stay in the cloud session
+and are never given to the user nor the session's network connections, so
+neither is scanned.
+
 Joins findings to `inference_hooks_request_denied` activities via
 `reference_id`. Read-only, rate-limited under the shared 600 req/min budget,
 cursors persisted so it resumes. Both truncation caps are raised to the
