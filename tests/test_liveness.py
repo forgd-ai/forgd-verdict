@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,14 +63,30 @@ S(sock, H).serve_forever()
 """
 
 
+def _listening(sock: Path) -> bool:
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1.0)
+    try:
+        probe.connect(str(sock))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 def _start(argv: list[str], sock: Path) -> subprocess.Popen:
+    """Start the daemon and return once its socket accepts a connection.
+
+    The socket file appears at bind, before listen: a connect in between is
+    refused, which a probe reports as the daemon down."""
     proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(200):
-        if sock.exists():
+        if sock.exists() and _listening(sock):
             return proc
         time.sleep(0.05)
     proc.kill()
-    raise AssertionError(f"daemon never created {sock}")
+    raise AssertionError(f"daemon never listened on {sock}")
 
 
 def _daemon_argv(kind: str, sock: Path) -> list[str]:
