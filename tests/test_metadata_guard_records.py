@@ -25,7 +25,7 @@ from forgd_verdict.store.base import DenialRecord, Store, VerdictRecord
 WRITER_SET = {
     VerdictRecord: {"source", "observed_at", "tenant_hash", "actor_hash", "salt_namespace",
                     "action", "shadow_action", "reference_id", "build", "client",
-                    "tiers_dropped", "fleet_orgs"},
+                    "tiers_dropped", "fleet_orgs", "link_keys"},
     DenialRecord: {"actor_hash", "tenant_hash", "observed_at"},
 }
 

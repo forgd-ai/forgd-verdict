@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from ..models import (
+    ACTION_DENY,
     FINDINGS_CAPPED,
     NO_CONTENT_READ,
     UNSCANNED,
@@ -34,11 +35,13 @@ from .base import (
     SOURCE_INFERENCE_HOOK,
     SOURCE_MANAGED_SCAN,
     SOURCE_OTEL_COLLECT,
+    SURFACE_CLAUDE_AI,
     SURFACE_SAVED_INSTRUCTIONS,
     TOKEN_SOURCES,
     WRITER_ADAPTER,
     WRITER_INTAKE_TOKEN,
     DenialRecord,
+    FindingRow,
     VerdictRecord,
     visible,
 )
@@ -581,7 +584,82 @@ def _latest_per_session(records: Iterable[VerdictRecord]):
             _observe(best, newest, (record.source, record.session_id), record)
         else:
             yield record
-    yield from _kept(best, newest)
+    yield from merge_linked(_kept(best, newest))
+
+
+def merge_linked(records: Iterable[VerdictRecord]) -> Iterator[VerdictRecord]:
+    """Count a chat and a Cowork remote session of one conversation once.
+
+    A unified Chat and Cowork conversation is returned both as a chat and as
+    a remote session, and each copy holds content the other does not. Two
+    adapter 3 records of the same org and member whose `link_keys` intersect
+    are merged into one: the session's record, on its surface, carrying the
+    findings of both with each detector and value once. Every other record
+    passes through unchanged.
+    """
+    linkable: list[VerdictRecord] = []
+    for record in records:
+        if record.source == SOURCE_COMPLIANCE_SCAN and record.link_keys:
+            linkable.append(record)
+        else:
+            yield record
+    parent = list(range(len(linkable)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[tuple[str | None, str | None, str], int] = {}
+    for i, record in enumerate(linkable):
+        for key in record.link_keys or ():
+            j = owner.setdefault((record.tenant_hash, record.actor_hash, key), i)
+            if j != i:
+                parent[root(i)] = root(j)
+    groups: dict[int, list[VerdictRecord]] = defaultdict(list)
+    for i, record in enumerate(linkable):
+        groups[root(i)].append(record)
+    for group in groups.values():
+        yield group[0] if len(group) == 1 else _merged(group)
+
+
+def _merged(group: list[VerdictRecord]) -> VerdictRecord:
+    """One record for linked records of one conversation. The base is the
+    preferred non-chat record (`session_preference`), or the preferred chat
+    when every record is a chat."""
+    sessions = [r for r in group if r.surface != SURFACE_CLAUDE_AI] or group
+    base = max(sessions, key=session_preference)
+    ordered = [base] + [r for r in group if r is not base]
+    findings: list[FindingRow] = []
+    seen: set[tuple[str, str]] = set()
+    for record in ordered:
+        for f in record.findings:
+            if (f.detector, f.excerpt_hash) not in seen:
+                seen.add((f.detector, f.excerpt_hash))
+                findings.append(f)
+    dropped: list[str] = []
+    for record in ordered:
+        dropped.extend(t for t in record.tiers_dropped if t not in dropped)
+    started = [r.session_started_at for r in group if r.session_started_at]
+    updated = [r.session_updated_at for r in group if r.session_updated_at]
+    counts = [r.messages_scanned for r in group if r.messages_scanned is not None]
+    totals = [r.messages_total for r in group if r.messages_total is not None]
+    return replace(
+        base,
+        action=ACTION_DENY if any(r.action == ACTION_DENY for r in group) else base.action,
+        findings=findings,
+        findings_count=len(findings),
+        tiers_dropped=dropped,
+        budget_exceeded=any(r.budget_exceeded for r in group) or base.budget_exceeded,
+        session_started_at=min(started) if started else None,
+        session_updated_at=max(updated) if updated else None,
+        messages_scanned=max(counts) if counts else None,
+        messages_total=max(totals) if totals else None,
+        scan_ms=sum(r.scan_ms or 0.0 for r in group),
+        observed_at=max(r.observed_at or "" for r in group),
+        link_keys=sorted({k for r in group for k in r.link_keys or ()}),
+    )
 
 
 def effective_since(since: str | None, reset_at: str | None) -> str | None:
@@ -965,6 +1043,7 @@ __all__ = [
     "detector_family",
     "effective_since",
     "latest_per_session",
+    "merge_linked",
     "preferred_observation",
     "session_preference",
     "normalize_surface",

@@ -19,6 +19,7 @@ from ..metadata import MetadataGuard, refuse_unsafe_labels
 from ..plugins import describe_for_log
 from ..store.base import (
     SOURCE_COMPLIANCE_SCAN,
+    SURFACE_CLAUDE_AI,
     DenialRecord,
     FindingRow,
     VerdictRecord,
@@ -63,6 +64,7 @@ def report_to_record(
         findings=[FindingRow.from_finding(f) for f in report.findings],
         budget_exceeded=report.budget_exceeded,
         tiers_dropped=list(report.tiers_dropped),
+        link_keys=list(report.link_keys) or None,
         build=build_id(),
     )
 
@@ -86,7 +88,7 @@ def chat_to_record(
         session_started_at=report.created_at,
         session_updated_at=report.updated_at,
         deleted_at=report.deleted_at,
-        surface="claude-ai",
+        surface=SURFACE_CLAUDE_AI,
         tenant_hash=pseudonym(org_id, salt, "org"),
         actor_hash=pseudonym(report.user_id, salt, "user"),
         model=report.model,
@@ -99,6 +101,7 @@ def chat_to_record(
         findings=[FindingRow.from_finding(f) for f in report.findings],
         budget_exceeded=report.budget_exceeded,
         tiers_dropped=list(report.tiers_dropped),
+        link_keys=list(report.link_keys) or None,
         build=build_id(),
     )
 
@@ -168,7 +171,9 @@ def activity_to_denial(
 # populations, not two views of one: `local` holds office agents, Cowork
 # and Claude Code sessions, `remote` holds Cowork remote ones, Claude Tag
 # sessions on a self-hosted runner pool and the new projects experience
-# (`product_surface` `claude_projects`), and they do not overlap.
+# (`product_surface` `claude_projects`), and they do not overlap. A unified
+# Chat and Cowork conversation is in `remote` and in the chats endpoint;
+# `store.query` counts the two records as one (see `link_keys`).
 #
 # Both by default. Scanning `local` only leaves every remote session
 # invisible to every run, and the coverage matrix reports the gap as an

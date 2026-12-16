@@ -65,6 +65,9 @@ SOURCE_COMPLIANCE_SCAN = "compliance_scan"
 # The surface of adapter 3's records of members' saved instructions. They
 # are not sessions, and `build_summary` counts them apart.
 SURFACE_SAVED_INSTRUCTIONS = "saved-instructions"
+# The surface of adapter 3's records of claude.ai chats, which is the
+# inference hook's source.application for the same product.
+SURFACE_CLAUDE_AI = "claude-ai"
 # Adapter 2. Kept distinct from `inference_hook` because the two see the
 # same tool call at different moments: the Code hook sees it BEFORE
 # execution, the inference hook only on the next request, after it has
@@ -280,6 +283,10 @@ class VerdictRecord:
     # Adapter 2 only, set by the intake: on a clean allow tally row, the
     # number of clean Code hook allows the row stands for (store/tally.py).
     tally: int | None = None
+    # Adapter 3 only: a chat's or a remote session's link keys
+    # (compliance.scanner.link_keys). `store.query` counts a chat and a remote
+    # session of the same member whose keys intersect as one conversation.
+    link_keys: list[str] | None = None
     findings_count: int = 0
     findings: list[FindingRow] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
