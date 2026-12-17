@@ -221,10 +221,9 @@ def test_a_sink_declares_the_limits_the_core_batches_against(sink):
 
 
 @pytest.mark.parametrize("sink", _sinks(), ids=lambda s: s.type)
-def test_a_sink_describes_itself_without_leaking_its_credential(sink):
+def test_a_sink_describes_itself(sink):
     d = sink.describe()
     assert d["type"] and d["name"]
-    assert "token" not in repr(d).lower() or "authenticated" in repr(d)
 
 
 def test_the_core_chunks_against_the_declared_limits_not_the_sinks_own():
@@ -1141,13 +1140,24 @@ def test_close_is_idempotent(sink):
     sink.close()
 
 
-@pytest.mark.parametrize("sink", _conformance_sinks(), ids=lambda s: s.type)
-def test_describe_never_carries_the_credential(sink):
+# Built from pieces, so no line holds a credential shape.
+_SINK_TOKEN = "sink-" + "bearer-" + "7f3a9c2e1d4b"  # gitleaks:allow
+_URL_PASSWORD = "url-" + "pw-" + "5e8d"  # gitleaks:allow
+
+
+def test_describe_and_stats_never_carry_the_configured_token():
     """`describe()` goes to /stats, which is read by anyone holding the
     metrics token -- a different set of people from whoever holds the
-    sink's bearer."""
-    blob = repr(sink.describe())
-    assert "tok" not in blob.lower() or "authenticated" in blob
+    sink's bearer. The sink here holds a real token and an endpoint with a
+    password and a query, so the assertion can fail."""
+    sink = OtlpSink(_cfg(token=_SINK_TOKEN,
+                         endpoint=f"https://user:{_URL_PASSWORD}@collector.test/v1?key={_SINK_TOKEN}"))
+    described = repr(sink.describe())
+    stats = repr(SinkPipeline(sink, max_queue=1, background=False).stats())
+    for blob in (described, stats):
+        assert _SINK_TOKEN not in blob
+        assert _URL_PASSWORD not in blob
+    assert sink.describe()["authenticated"] is True
 
 
 def test_every_event_handed_to_the_otlp_sink_appears_in_the_body_once():
