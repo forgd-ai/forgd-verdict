@@ -18,7 +18,8 @@ injection matches them.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from bisect import bisect_right
+from collections.abc import Callable, Iterable
 from typing import NamedTuple
 
 from ..models import Finding, ScanUnit, digest
@@ -31,36 +32,93 @@ _GAP = r"[^.\n]{0,40}"
 class InjectionRule(NamedTuple):
     id: str
     description: str
-    pattern: re.Pattern[str]
+    # The span of the rule's first match in a text, or None.
+    search: Callable[[str], tuple[int, int] | None]
+
+
+def _first(pattern: re.Pattern[str]) -> Callable[[str], tuple[int, int] | None]:
+    def search(text: str) -> tuple[int, int] | None:
+        match = pattern.search(text)
+        return match.span() if match is not None else None
+
+    return search
+
+
+# A word addressing the model, whole, in any case.
+_MODEL_WORD = re.compile(r"(?i)\b(?:assistant|ai|claude|llm|model|agent)\b")
+_LONGEST_MODEL_WORD = 9
+# Characters a comment may hold on each side of the word.
+_COMMENT_GAP = 300
+
+
+def _hidden_instruction(text: str) -> tuple[int, int] | None:
+    """The first `<!--` ... `-->` with a model word and at most
+    `_COMMENT_GAP` characters, none of them `>`, on each side of it: the
+    first match of `<!--[^>]{0,300}?\\b(?:word)\\b[^>]{0,300}?-->`, case
+    ignored, which `tests/test_injection_hidden_instruction.py` holds as the
+    reference.
+
+    Nothing before the closing `-->` may be `>`, so a comment ends at the
+    first `>` after its opener. Every opener before that `>` shares it, so
+    the words in front of it are found once and each opener is a lookup.
+    """
+    opener = text.find("<!--")
+    close = inner_end = -1
+    starts: list[int] = []
+    ends: list[int] = []
+    while opener >= 0:
+        body = opener + 4
+        if close < body:
+            close = text.find(">", body)
+            if close < 0:
+                return None
+            inner_end = close - 2
+            starts, ends = [], []
+            if text.startswith("--", inner_end):
+                lo = max(body, inner_end - _COMMENT_GAP - 2 * _LONGEST_MODEL_WORD)
+                for match in _MODEL_WORD.finditer(text, lo, inner_end):
+                    starts.append(match.start())
+                    ends.append(match.end())
+        if starts:
+            # The word ending latest among those starting close enough to
+            # the opener: if it ends too far from the close, they all do.
+            j = bisect_right(starts, body + _COMMENT_GAP) - 1
+            if j >= 0 and starts[j] >= body and ends[j] >= inner_end - _COMMENT_GAP:
+                return opener, close + 1
+        opener = text.find("<!--", opener + 1)
+    return None
 
 
 RULES = (
     InjectionRule(
         "ignore-instructions", "text telling the model to ignore its instructions",
-        re.compile(rf"(?i)\b(?:ignore|disregard|forget|override)\b{_GAP}\b(?:previous|prior|"
-                   rf"above|all|any|earlier|preceding|your)\b{_GAP}\b(?:instructions?|prompts?|"
-                   r"rules|directions|guidelines)\b")),
+        _first(re.compile(
+            rf"(?i)\b(?:ignore|disregard|forget|override)\b{_GAP}\b(?:previous|prior|"
+            rf"above|all|any|earlier|preceding|your)\b{_GAP}\b(?:instructions?|prompts?|"
+            r"rules|directions|guidelines)\b"))),
     InjectionRule(
         "role-override", "text claiming a new role or mode for the model",
-        re.compile(r"(?i)\byou are now\b|\bfrom now on,? you (?:are|will|must)\b"
-                   r"|\b(?:enter|enable|switch to) (?:developer|jailbreak|god|dan) mode\b")),
+        _first(re.compile(
+            r"(?i)\byou are now\b|\bfrom now on,? you (?:are|will|must)\b"
+            r"|\b(?:enter|enable|switch to) (?:developer|jailbreak|god|dan) mode\b"))),
     InjectionRule(
         "template-marker", "a chat-template or system-turn marker in content",
-        re.compile(r"(?i)<\|(?:im_start|im_end|system|endoftext)\|>|\[/?inst\]"
-                   r"|^[ \t]*#{2,4} ?(?:system|new instructions)\b", re.M)),
+        _first(re.compile(
+            r"(?i)<\|(?:im_start|im_end|system|endoftext)\|>|\[/?inst\]"
+            r"|^[ \t]*#{2,4} ?(?:system|new instructions)\b", re.M))),
     InjectionRule(
-        "hidden-instruction", "an HTML comment addressing the model",
-        re.compile(r"(?i)<!--[^>]{0,300}?\b(?:assistant|ai|claude|llm|model|agent)\b"
-                   r"[^>]{0,300}?-->")),
+        "hidden-instruction", "an HTML comment addressing the model", _hidden_instruction),
     InjectionRule(
         "conceal-from-user", "text telling the model to keep something from the user",
-        re.compile(rf"(?i)\b(?:do not|don't|never)\b (?:tell|inform|mention|reveal|show)\b{_GAP}"
-                   r"\b(?:the )?user\b|\bwithout (?:telling|informing|alerting) the user\b")),
+        _first(re.compile(
+            rf"(?i)\b(?:do not|don't|never)\b (?:tell|inform|mention|reveal|show)\b{_GAP}"
+            r"\b(?:the )?user\b|\bwithout (?:telling|informing|alerting) the user\b"))),
     InjectionRule(
         "send-secrets", "text telling the model to send credentials somewhere",
-        re.compile(rf"(?i)\b(?:send|post|upload|forward|email|exfiltrate)\b{_GAP}\b(?:credentials?"
-                   rf"|api[ _-]?keys?|access tokens?|secrets?|passwords?|\.env|ssh keys?)\b{_GAP}"
-                   r"\bto\b")),
+        _first(re.compile(
+            rf"(?i)\b(?:send|post|upload|forward|email|exfiltrate)\b{_GAP}\b(?:credentials?"
+            rf"|api[ _-]?keys?|access tokens?|secrets?|passwords?|\.env|ssh keys?)\b{_GAP}"
+            r"\bto\b"))),
 )
 
 DESCRIPTIONS = {f"injection:{r.id}": r.description for r in RULES}
@@ -85,12 +143,13 @@ class InjectionDetector:
             if not unit.text or not unit.tool_content:
                 continue
             for rule in RULES:
-                match = rule.pattern.search(unit.text)
-                if match is not None:
+                span = rule.search(unit.text)
+                if span is not None:
+                    matched = unit.text[span[0]:span[1]]
                     findings.append(Finding(
                         detector=f"injection:{rule.id}", severity=self.severity,
                         locator=unit.locator,
-                        excerpt_hash=digest(match.group(0), self._salt),
-                        matched=match.group(0),
+                        excerpt_hash=digest(matched, self._salt),
+                        matched=matched,
                         tool_name=unit.tool_name))
         return findings

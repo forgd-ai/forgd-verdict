@@ -133,6 +133,13 @@ def _t0_scan(rule: t0_regex.Rule) -> Callable[[str], object]:
     return scan
 
 
+def _search_scan(search: Callable[[str], object]) -> Callable[[str], object]:
+    def scan(text: str) -> None:
+        search(text)
+
+    return scan
+
+
 def _spans_scan(find: Callable[[str], Iterable[tuple[int, int]]]) -> Callable[[str], object]:
     def scan(text: str) -> None:
         for _span in find(text):
@@ -146,7 +153,7 @@ ALL_RULES: tuple[tuple[str, Callable[[str], object]], ...] = tuple(
     [(f"regex:{r.id}", _t0_scan(r)) for r in t0_regex.RULES]
     + [(f"checksum:{c.id}", _finditer(c.pattern)) for c in checksums.CHECKS]
     + [(f"shell:{r.id}", _spans_scan(r.find)) for r in shell_exfil.RULES]
-    + [(f"injection:{r.id}", _finditer(r.pattern)) for r in injection.RULES]
+    + [(f"injection:{r.id}", _search_scan(r.search)) for r in injection.RULES]
 )
 
 # Modules whose module-level patterns run on request or scanned content.
@@ -260,6 +267,9 @@ PATTERN_SHAPES: dict[str, tuple[Shape, ...]] = {
     "forgd_verdict.detectors.t0_regex._HEX": (Shape("A"), Shape("A", tail="G")),
     "forgd_verdict.detectors.t0_regex._NOT_BASE32": (Shape("A"), Shape("0")),
     "forgd_verdict.detectors.t0_regex._JWT_START": (Shape("eyJ"), Shape("eyJ-"), Shape("aeyJ")),
+    "forgd_verdict.detectors.injection._MODEL_WORD": (
+        Shape("ai "), Shape("a"), Shape("assistan"), Shape("ai", tail="x"),
+    ),
     "forgd_verdict.detectors.shell_exfil._SINK_AT": (Shape("curl "), Shape("nc"), Shape("http")),
     "forgd_verdict.detectors.shell_exfil._SOURCE_AT": (Shape(".env "), Shape("/.aws/etc/shadow")),
     "forgd_verdict.detectors.shell_exfil._FLAG_AT": (
