@@ -14,9 +14,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
-from pathlib import Path
 
 import pytest
 import terraform_render
@@ -35,7 +32,6 @@ from test_app_cloudrun import (
     _services,
     _walk,
     requires_terraform,
-    terraform,
 )
 from test_app_cloudrun import ON as SERVICES_ON
 
@@ -157,8 +153,19 @@ def _left_out() -> dict[str, str]:
     return {"main.tf": main, "variables.tf": variables, "outputs.tf": outputs}
 
 
-def _evaluate(root: Path, files: dict[str, str], **variables) -> dict:
-    return aca._evaluate(root, files, required=REQUIRED, ref=REF, **variables)
+# Every provider-free evaluation a test below reads, planned in one `terraform test`.
+EVALS = terraform_render.Evaluations("app-cloudrun-admins", command="plan")
+
+
+def _evaluate(files: dict[str, str], **variables) -> str:
+    """The key in EVALS of aca._evaluation of `files`."""
+    module, given = aca._evaluation(files, required=REQUIRED, ref=REF, **variables)
+    return EVALS.add(module, **given)
+
+
+def _evaluated(key: str) -> dict:
+    """The case's outputs that are not null."""
+    return {n: v for n, v in EVALS[key].items() if v is not None}
 
 
 def test_leaving_admins_out_removes_every_mention_of_them():
@@ -170,12 +177,18 @@ def test_leaving_admins_out_removes_every_mention_of_them():
         assert "FORGD_OVERRIDES_SIGNING_KEY" not in text and "FORGD_OVERRIDES_VERIFY_KEY" not in text, name
 
 
+def _off_extra(intake: bool) -> dict:
+    return {"enable_intake": intake, "org_ids": {"prod": "00000000-0000-0000-0000-00000000000b"}, **SERVICES_ON}
+
+
+OFF_VERSUS_LEFT_OUT = {intake: (_evaluate(_files(), **_off_extra(intake)), _evaluate(_left_out(), **_off_extra(intake)))
+                       for intake in (False, True)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("intake", [False, True])
-def test_off_evaluates_exactly_as_the_module_with_admins_left_out(tmp_path, intake):
-    extra = {"enable_intake": intake, "org_ids": {"prod": "00000000-0000-0000-0000-00000000000b"}, **SERVICES_ON}
-    got = _evaluate(tmp_path / "off", _files(), **extra)
-    before = _evaluate(tmp_path / "left-out", _left_out(), **extra)
+def test_off_evaluates_exactly_as_the_module_with_admins_left_out(intake):
+    got, before = (_evaluated(k) for k in OFF_VERSUS_LEFT_OUT[intake])
     admins_only = ("dashboard_secrets", "overrides_env", "ready_path")
     assert {k: v for k, v in got["locals"].items() if k not in admins_only} == before["locals"]
     assert got["locals"]["ready_path"] == "/healthz"
@@ -188,10 +201,13 @@ def test_off_evaluates_exactly_as_the_module_with_admins_left_out(tmp_path, inta
         {k: v for k, v in before.items() if k not in ("locals", "resources")}
 
 
+EVALUATED_ON = _evaluate(_files(), **ON)
+EVALUATED_OFF = _evaluate(_files())
+
+
 @requires_terraform
-def test_on_the_dashboard_moves_to_control_members_and_reads_the_form_key(tmp_path):
-    got = _evaluate(tmp_path / "on", _files(), **ON)
-    before = _evaluate(tmp_path / "off", _files())
+def test_on_the_dashboard_moves_to_control_members_and_reads_the_form_key():
+    got, before = _evaluated(EVALUATED_ON), _evaluated(EVALUATED_OFF)
     assert got["o_control_members"] == {"dashboard": "ref"}
     assert got["o_reader_members"] == {k: v for k, v in before["o_reader_members"].items() if k != "dashboard"}
     assert got["locals"]["role_secrets"]["dashboard"] == {"FORGD_DASHBOARD_FORM_KEY": FORM_KEY,
@@ -206,19 +222,26 @@ def test_on_the_dashboard_moves_to_control_members_and_reads_the_form_key(tmp_pa
 
 SIGNING = "FORGD_OVERRIDES_SIGNING_KEY"
 VERIFY = "FORGD_OVERRIDES_VERIFY_KEY"
+INTAKE_IDS = {True: "intake", False: "no-intake"}
+# Admins on, with and without the intake, its token given when it is on.
+ON_BY_INTAKE = {INTAKE_IDS[intake]: _evaluate(_files(), **ON, enable_intake=intake,
+                                              **({"intake_token_secret_ids": {"dev": SECRET + "intake"}}
+                                                 if intake else {}))
+                for intake in (True, False)}
+# Admins on, the intake given no token.
+ON_NO_TOKEN = {INTAKE_IDS[intake]: _evaluate(_files(), **ON, enable_intake=intake) for intake in (True, False)}
 
 
 @requires_terraform
 @pytest.mark.parametrize("intake", [True, False], ids=["intake", "no-intake"])
-def test_on_only_the_dashboard_reads_the_signing_key(tmp_path, intake):
+def test_on_only_the_dashboard_reads_the_signing_key(intake):
     """Evaluated with admins on, the refusal aside. The signing key is a
     secret of the dashboard's alone: no other role's secrets, accessor
     bindings or plain environment name it.
 
     Mutation: put FORGD_OVERRIDES_SIGNING_KEY in base_env, or in another
     role's secrets."""
-    got = _evaluate(tmp_path / "on", _files(), **ON, enable_intake=intake,
-                    **({"intake_token_secret_ids": {"dev": SECRET + "intake"}} if intake else {}))
+    got = _evaluated(ON_BY_INTAKE[INTAKE_IDS[intake]])
     role_secrets = got["locals"]["role_secrets"]
     assert set(role_secrets) == ({"verdict", "collector", "dashboard", "ingest"} | ({"intake"} if intake else set()))
     holders = {role for role, secrets in role_secrets.items()
@@ -244,20 +267,24 @@ def test_the_signing_key_is_named_only_in_the_dashboard_secrets():
     assert SIGNING in _locals()["dashboard_secrets"]
 
 
+ONE_VERIFY_KEY = {INTAKE_IDS[intake]: _evaluate(_files(), **{**ON, "overrides_verify_keys": VERIFY_KEYS[:1]},
+                                                enable_intake=intake)
+                  for intake in (True, False)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("intake", [True, False], ids=["intake", "no-intake"])
-def test_on_every_service_takes_the_verify_keys_joined(tmp_path, intake):
+def test_on_every_service_takes_the_verify_keys_joined(intake):
     """Evaluated with admins on, the refusal aside: base_env, which every
     container's env takes (test_every_container_takes_overrides_enabled_from_base_env),
     carries FORGD_OVERRIDES_VERIFY_KEY as the listed keys joined by commas.
 
     Mutation: join with another separator, or list only the first key."""
-    got = _evaluate(tmp_path / "on", _files(), **ON, enable_intake=intake)
+    got = _evaluated(ON_NO_TOKEN[INTAKE_IDS[intake]])
     want = ",".join(VERIFY_KEYS)
     assert got["locals"]["overrides_env"][VERIFY] == want
     assert got["locals"]["base_env"][VERIFY] == want
-    one = _evaluate(tmp_path / "one", _files(), **{**ON, "overrides_verify_keys": VERIFY_KEYS[:1]},
-                    enable_intake=intake)
+    one = _evaluated(ONE_VERIFY_KEY[INTAKE_IDS[intake]])
     assert one["locals"]["base_env"][VERIFY] == VERIFY_KEYS[0]
 
 
@@ -282,47 +309,42 @@ def _preconditions() -> list[tuple[str, str]]:
     return out
 
 
-@pytest.fixture(scope="module")
-def harness(tmp_path_factory):
-    root = tmp_path_factory.mktemp("cloudrun-admins")
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
+def _plan(**variables) -> str:
+    """The key in EVALS of a terraform_data resource holding the dashboard
+    service's preconditions, planned with the required variables and
+    `variables`."""
     checks = "".join(
         f"    precondition {{\n      condition     = {c}\n      error_message = {m}\n    }}\n"
         for c, m in _preconditions())
-    (root / "main.tf").write_text(
-        'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n", encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={root}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return root
+    main = 'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n"
+    return EVALS.add({"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main},
+                     **{**REQUIRED, **variables})
 
 
-def _plan(root: Path, **variables) -> subprocess.CompletedProcess:
-    (root / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    return subprocess.run([terraform, f"-chdir={root}", "plan", "-input=false", "-no-color",
-                           "-lock=false", "-refresh=false"], capture_output=True, text=True, timeout=120)
+PLANS_OFF = _plan()
 
 
 @requires_terraform
-def test_off_plans_with_nothing_set(harness):
-    out = _plan(harness)
-    assert out.returncode == 0, out.stderr
+def test_off_plans_with_nothing_set():
+    aca_admins.accepted(EVALS, PLANS_OFF)
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables,fragment", [
-    (ON, "signs in through IAP, whose tokens carry no groups"),
-    ({"dashboard_admins_enabled": True}, "needs dashboard_form_key_secret_id"),
-    ({**ON, "overrides_writer_lockout": False}, "needs overrides_writer_lockout"),
-    ({k: v for k, v in ON.items() if k != "dashboard_signing_key_secret_id"},
+REFUSED_AT_PLAN = [
+    (_plan(**ON), "signs in through IAP, whose tokens carry no groups"),
+    (_plan(dashboard_admins_enabled=True), "needs dashboard_form_key_secret_id"),
+    (_plan(**{**ON, "overrides_writer_lockout": False}), "needs overrides_writer_lockout"),
+    (_plan(**{k: v for k, v in ON.items() if k != "dashboard_signing_key_secret_id"}),
      "needs dashboard_signing_key_secret_id, the secret holding FORGD_OVERRIDES_SIGNING_KEY"),
-    ({k: v for k, v in ON.items() if k != "overrides_verify_keys"},
+    (_plan(**{k: v for k, v in ON.items() if k != "overrides_verify_keys"}),
      "needs overrides_verify_keys, the public keys listed in FORGD_OVERRIDES_VERIFY_KEY"),
-])
-def test_admins_are_refused_at_plan(harness, variables, fragment):
-    out = _plan(harness, **variables)
-    assert out.returncode != 0, out.stdout
-    assert fragment in aca._flat(out.stderr), out.stderr
+]
+
+
+@requires_terraform
+@pytest.mark.parametrize("key,fragment", REFUSED_AT_PLAN,
+                         ids=[f"variables{i}-{fragment}" for i, (_, fragment) in enumerate(REFUSED_AT_PLAN)])
+def test_admins_are_refused_at_plan(key, fragment):
+    assert fragment in aca_admins.refused(EVALS, key)
 
 
 # Each precondition but the IAP refusal, by the fragment its message carries.
@@ -330,13 +352,19 @@ NEEDS = ("needs overrides_writer_lockout", "needs dashboard_form_key_secret_id",
          "needs dashboard_signing_key_secret_id", "needs overrides_verify_keys")
 
 
+PLANS_ON = _plan(**ON)
+
+
 @requires_terraform
-def test_with_everything_set_only_the_iap_refusal_remains(harness):
-    out = _plan(harness, **ON)
-    assert out.returncode != 0, out.stdout
-    assert "signs in through IAP" in aca._flat(out.stderr), out.stderr
+def test_with_everything_set_only_the_iap_refusal_remains():
+    flat = aca_admins.refused(EVALS, PLANS_ON)
+    assert "signs in through IAP" in flat, flat
     for fragment in NEEDS:
-        assert fragment not in aca._flat(out.stderr), (fragment, out.stderr)
+        assert fragment not in flat, (fragment, flat)
+
+
+KEY_LEFT_OUT = {missing: _plan(**{k: v for k, v in ON.items() if k != missing})
+                for missing in ("dashboard_signing_key_secret_id", "overrides_verify_keys")}
 
 
 @requires_terraform
@@ -344,47 +372,45 @@ def test_with_everything_set_only_the_iap_refusal_remains(harness):
     ("dashboard_signing_key_secret_id", "needs dashboard_signing_key_secret_id"),
     ("overrides_verify_keys", "needs overrides_verify_keys"),
 ])
-def test_each_key_precondition_fires_as_its_own(harness, missing, fragment):
+def test_each_key_precondition_fires_as_its_own(missing, fragment):
     """With one key left out, its own precondition fires and no other
     precondition but the IAP refusal does.
 
     Mutation: test the form key, or the other key, in the precondition."""
-    out = _plan(harness, **{k: v for k, v in ON.items() if k != missing})
-    assert out.returncode != 0, out.stdout
-    flat = aca._flat(out.stderr)
-    assert fragment in flat, out.stderr
+    flat = aca_admins.refused(EVALS, KEY_LEFT_OUT[missing])
+    assert fragment in flat, flat
     for other in NEEDS:
         if other != fragment:
-            assert other not in flat, (other, out.stderr)
+            assert other not in flat, (other, flat)
 
 
 @requires_terraform
-@pytest.mark.parametrize("variables,fragment", [
-    ({"dashboard_signing_key_secret_id": "overrides-signing-key"}, "dashboard_signing_key_secret_id must be empty"),
-    ({"dashboard_signing_key_secret_id": "projects/p/secrets/a/versions/1"},
+@pytest.mark.parametrize("key,fragment", [
+    (_plan(dashboard_signing_key_secret_id="overrides-signing-key"), "dashboard_signing_key_secret_id must be empty"),
+    (_plan(dashboard_signing_key_secret_id="projects/p/secrets/a/versions/1"),
      "dashboard_signing_key_secret_id must be empty"),
-    ({"overrides_verify_keys": ["short"]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [VERIFY_KEYS[0][:42]]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [VERIFY_KEYS[0] + "A"]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [VERIFY_KEYS[0][:42] + "="]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [VERIFY_KEYS[0][:42] + "+"]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [VERIFY_KEYS[0], ""]}, "overrides_verify_keys must list Ed25519 public keys"),
-    ({"overrides_verify_keys": [",".join(VERIFY_KEYS)]}, "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=["short"]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[VERIFY_KEYS[0][:42]]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[VERIFY_KEYS[0] + "A"]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[VERIFY_KEYS[0][:42] + "="]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[VERIFY_KEYS[0][:42] + "+"]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[VERIFY_KEYS[0], ""]), "overrides_verify_keys must list Ed25519 public keys"),
+    (_plan(overrides_verify_keys=[",".join(VERIFY_KEYS)]), "overrides_verify_keys must list Ed25519 public keys"),
 ], ids=["signing-not-an-id", "signing-a-version", "verify-short", "verify-42", "verify-44", "verify-padded",
         "verify-standard-alphabet", "verify-empty-entry", "verify-joined-in-one"])
-def test_the_key_variables_refuse_bad_input(harness, variables, fragment):
+def test_the_key_variables_refuse_bad_input(key, fragment):
     """Admins off, so only the validation can refuse.
 
     Mutation: loosen either regex (drop the anchors, or allow + and =)."""
-    out = _plan(harness, **variables)
-    assert out.returncode != 0, out.stdout
-    assert fragment in aca._flat(out.stderr), out.stderr
+    assert fragment in aca_admins.refused(EVALS, key)
+
+
+GOOD_KEYS = _plan(dashboard_signing_key_secret_id=SIGNING_KEY, overrides_verify_keys=VERIFY_KEYS)
 
 
 @requires_terraform
-def test_the_key_variables_accept_good_input(harness):
-    out = _plan(harness, dashboard_signing_key_secret_id=SIGNING_KEY, overrides_verify_keys=VERIFY_KEYS)
-    assert out.returncode == 0, out.stderr
+def test_the_key_variables_accept_good_input():
+    aca_admins.accepted(EVALS, GOOD_KEYS)
 
 
 # --- FORGD_OVERRIDES_ENABLED --------------------------------------------------------
@@ -446,21 +472,26 @@ def _left_set(left_set: bool) -> dict:
 
 OFF = {(intake, left_set): RENDERED.add(**(RENDER if intake else NO_INTAKE), **_left_set(left_set))
        for intake in (True, False) for left_set in (False, True)}
+# The pinned baseline and the current module, each rendered twice to find
+# what a mock left random.
+BASELINE = terraform_render.Renders("app-cloudrun", module_dir=terraform_render.baseline("app-cloudrun"), twice=True)
+CURRENT = terraform_render.Renders("app-cloudrun", twice=True)
+VERSUS_BASELINE = {(intake, left_set): (BASELINE.add(**(RENDER if intake else NO_INTAKE)),
+                                        CURRENT.add(**(RENDER if intake else NO_INTAKE), **_left_set(left_set)))
+                   for intake in (True, False) for left_set in (False, True)}
 
 
 @requires_terraform
 @pytest.mark.parametrize("intake", [True, False], ids=["intake", "no-intake"])
 @pytest.mark.parametrize("left_set", [False, True], ids=["unset", "admin-inputs-left-set"])
-def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_path, left_set, intake):
+def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left_set, intake):
     """Every resource, rendered in full, equals the pinned baseline's rendering
     of the same variables.
 
     Mutation: set FORGD_OVERRIDES_ENABLED, FORGD_OVERRIDES_WRITER_ROLES,
     FORGD_OVERRIDES_VERIFY_KEY or FORGD_OVERRIDES_SIGNING_KEY whatever
     dashboard_admins_enabled says."""
-    variables = RENDER if intake else NO_INTAKE
-    current = _left_set(left_set)
-    assert terraform_render.off_versus_baseline(tmp_path, "app-cloudrun", variables, current) == []
+    assert terraform_render.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
     rendered = RENDERED[OFF[intake, left_set]]
     for name in (ENABLED, WRITER_ROLES, SIGNING, VERIFY, SIGNING_KEY, *VERIFY_KEYS):
         assert name not in json.dumps(rendered), name
@@ -502,25 +533,32 @@ def test_each_writer_resource_runs_as_a_service_account_of_its_own():
 
 @requires_terraform
 @pytest.mark.parametrize("intake", [True, False], ids=["intake", "no-intake"])
-def test_on_the_writer_roles_are_the_roles_the_plan_deploys(tmp_path, intake):
+def test_on_the_writer_roles_are_the_roles_the_plan_deploys(intake):
     """Evaluated with admins on, the refusal aside: Cloud Run always runs
     verdict, collector and ingest, and intake with enable_intake, each as its
     own identity, so every one is listed. Every container takes the variable
     from base_env, above.
 
     Mutation: list a role the module does not deploy, or leave one out."""
-    got = _evaluate(tmp_path / "on", _files(), **ON, enable_intake=intake)
+    got = _evaluated(ON_NO_TOKEN[INTAKE_IDS[intake]])
     want = "verdict,collector,intake,ingest" if intake else "verdict,collector,ingest"
     assert _deployed_writers(got) == want
     assert got["locals"]["overrides_env"] == {ENABLED: "true", WRITER_ROLES: want, VERIFY: ",".join(VERIFY_KEYS)}
     assert got["locals"]["base_env"][WRITER_ROLES] == want
 
 
-@requires_terraform
-def test_a_writer_roles_list_that_always_names_intake_is_caught(tmp_path):
-    """The check above fails on a module that lists intake whether or not it deploys it."""
+def _always_intake() -> dict[str, str]:
     files = _files()
     assert files["main.tf"].count(WRITER_ROLES_EXPR) == 1
     files["main.tf"] = files["main.tf"].replace(WRITER_ROLES_EXPR, '"verdict,collector,intake,ingest"')
-    got = _evaluate(tmp_path / "edited", files, **ON, enable_intake=False)
+    return files
+
+
+ALWAYS_INTAKE = _evaluate(_always_intake(), **ON, enable_intake=False)
+
+
+@requires_terraform
+def test_a_writer_roles_list_that_always_names_intake_is_caught():
+    """The check above fails on a module that lists intake whether or not it deploys it."""
+    got = _evaluated(ALWAYS_INTAKE)
     assert got["locals"]["overrides_env"][WRITER_ROLES] != _deployed_writers(got)

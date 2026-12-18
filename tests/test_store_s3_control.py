@@ -16,11 +16,9 @@ import fnmatch
 import json
 import re
 import shutil
-import subprocess
-from pathlib import Path
 
 import pytest
-from terraform_render import off_versus_baseline
+import terraform_render
 from test_terraform_modules import STORE_S3, _blocks, _policy_documents, _top_level
 
 MODULE = STORE_S3.parent
@@ -58,14 +56,15 @@ def _locals() -> dict[str, str]:
             for i, m in enumerate(starts)}
 
 
-def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run([terraform, f"-chdir={cwd}", *args, "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+EVALS = terraform_render.Evaluations("store-s3")
+_KEYS: dict[str, str] = {}
 
 
-def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
-    """Each expression's value against variables.tf and the locals it reads,
-    with the bucket's ARN built from var.bucket_name."""
+def _register(exprs: dict[str, str], **variables) -> str:
+    """Registers in EVALS each expression's value against variables.tf and
+    the locals it reads, with the bucket's ARN built from var.bucket_name,
+    for `_evaluate` to read."""
+    key_exprs = exprs
     arn = '"arn:aws:s3:::${var.bucket_name}"'
 
     def plain(e: str) -> str:
@@ -79,18 +78,17 @@ def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
             if name not in needed:
                 needed[name] = plain(all_locals[name])
                 pending.append(needed[name])
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        "locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
-        + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()),
-        encoding="utf-8")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    assert _run(["init", "-input=false"], tmp_path).returncode == 0
-    out = _run(["apply", "-auto-approve", "-input=false"], tmp_path)
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+    main = ("locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
+            + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()))
+    key = EVALS.add({"variables.tf": VARIABLES.read_text(encoding="utf-8"), "main.tf": main},
+                    **{**REQUIRED, **variables})
+    _KEYS[json.dumps([key_exprs, variables], sort_keys=True)] = key
+    return key
+
+
+def _evaluate(exprs: dict[str, str], **variables) -> dict:
+    """The values `_register(exprs, **variables)` registered."""
+    return EVALS[_KEYS[json.dumps([exprs, variables], sort_keys=True)]]
 
 
 # --- off -----------------------------------------------------------------
@@ -183,19 +181,23 @@ def test_an_audit_put_without_if_none_match_is_denied_to_the_control_role():
     assert tests == ["Null"], tests
 
 
+for _prefix in ["", "org/prod"]:
+    _register({"o": OVERRIDES, "a": AUDIT}, key_prefix=_prefix)
+
+
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_the_control_arns_are_the_overrides_object_and_the_audit_prefix(tmp_path, prefix):
-    got = _evaluate(tmp_path, {"o": OVERRIDES, "a": AUDIT}, key_prefix=prefix)
+def test_the_control_arns_are_the_overrides_object_and_the_audit_prefix(prefix):
+    got = _evaluate({"o": OVERRIDES, "a": AUDIT}, key_prefix=prefix)
     root = f"arn:aws:s3:::forgd-findings/{prefix + '/' if prefix else ''}"
     assert got == {"o": f"{root}state/runtime-overrides.json",
                    "a": f"{root}audit/runtime-overrides/*"}, got
 
 
 @requires_terraform
-def test_the_control_arns_reach_nothing_else(tmp_path):
+def test_the_control_arns_reach_nothing_else():
     prefix = "org/prod"
-    got = _evaluate(tmp_path, {"o": OVERRIDES, "a": AUDIT}, key_prefix=prefix)
+    got = _evaluate({"o": OVERRIDES, "a": AUDIT}, key_prefix=prefix)
     arn = "arn:aws:s3:::forgd-findings/"
 
     def allowed(key: str) -> bool:
@@ -220,17 +222,22 @@ def _control_preconditions() -> list[str]:
     return [_attr(p, "condition") for k, _, p in _blocks(lifecycle) if k == "precondition"]
 
 
-@requires_terraform
-@pytest.mark.parametrize("case,ok", [
+CONTROL_ROLE_CASES = [
     ({"control_assume_role_policy": "{}"}, True),
     ({}, False),
     ({"control_assume_role_policy": "{}", "control_role_name": "forgd-dashboard-reader"}, False),
     ({"control_assume_role_policy": "{}", "control_role_name": "forgd-verdict-writer"}, False),
-])
-def test_a_control_role_without_trust_or_named_as_another_is_refused(tmp_path, case, ok):
+]
+for _case, _ in CONTROL_ROLE_CASES:
+    _register({f"p{i}": c for i, c in enumerate(_control_preconditions())}, control_enabled=True, **_case)
+
+
+@requires_terraform
+@pytest.mark.parametrize("case,ok", CONTROL_ROLE_CASES)
+def test_a_control_role_without_trust_or_named_as_another_is_refused(case, ok):
     conditions = _control_preconditions()
     assert len(conditions) == 2, conditions
-    got = _evaluate(tmp_path, {f"p{i}": c for i, c in enumerate(conditions)}, control_enabled=True, **case)
+    got = _evaluate({f"p{i}": c for i, c in enumerate(conditions)}, control_enabled=True, **case)
     assert all(got.values()) is ok, (case, got)
 
 
@@ -280,10 +287,9 @@ def _ref(item: str) -> bool:
     return re.fullmatch(r"(local|var|aws_\w+)\.[\w.\[\]*]+", item) is not None
 
 
-def _decider(tmp_path: Path, prefix: str):
-    """A function (role, action, key, if_none_match) -> allowed, evaluating
-    the module's identity policies and bucket policy as IAM does: allowed
-    when some Allow matches and no Deny does."""
+def _statements() -> tuple[list, dict[str, str]]:
+    """Every non-KMS statement of the module's identity and bucket policies,
+    by policy, and a name for each resource they list."""
     docs = _policy_documents()
     statements = [(name, st) for name in ("writer", "reader", "control", "bucket")
                   for st in docs[name] if not any(a.startswith("kms:") for a in st["actions"])]
@@ -291,8 +297,25 @@ def _decider(tmp_path: Path, prefix: str):
     for _, st in statements:
         for item in st["resources"]:
             exprs.setdefault(item, f"r{len(exprs)}")
-    got = _evaluate(tmp_path, {n: (e if _ref(e) else json.dumps(e)) for e, n in exprs.items()},
-                    key_prefix=prefix, control_enabled=True, control_assume_role_policy="{}")
+    return statements, exprs
+
+
+def _resource_exprs() -> dict[str, str]:
+    _, exprs = _statements()
+    return {n: (e if _ref(e) else json.dumps(e)) for e, n in exprs.items()}
+
+
+for _prefix in ["", "org/prod"]:
+    _register(_resource_exprs(), key_prefix=_prefix, control_enabled=True, control_assume_role_policy="{}")
+
+
+def _decider(prefix: str):
+    """A function (role, action, key, if_none_match) -> allowed, evaluating
+    the module's identity policies and bucket policy as IAM does: allowed
+    when some Allow matches and no Deny does."""
+    statements, exprs = _statements()
+    got = _evaluate(_resource_exprs(), key_prefix=prefix, control_enabled=True,
+                    control_assume_role_policy="{}")
     resolved = {e: got[n] for e, n in exprs.items()}
 
     def matches(st, role, action, arn, if_none_match):
@@ -327,9 +350,9 @@ def _decider(tmp_path: Path, prefix: str):
 
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_the_effective_writes_to_the_overrides_are_the_control_roles_alone(tmp_path, prefix):
+def test_the_effective_writes_to_the_overrides_are_the_control_roles_alone(prefix):
     """Mutation: drop the writer's Deny from the bucket policy."""
-    allowed = _decider(tmp_path, prefix)
+    allowed = _decider(prefix)
     root = f"{prefix}/" if prefix else ""
     overrides = f"{root}state/runtime-overrides.json"
     audit = f"{root}audit/runtime-overrides/2026-09-28/20260928T140311Z-0123456789ab-request.json"
@@ -357,14 +380,19 @@ def _output(name: str) -> str:
     return body[start:end].strip()
 
 
+for _prefix in ["", "org/prod"]:
+    _register({"p": _output("writer_deny_policy_json")}, key_prefix=_prefix, control_enabled=True)
+_register({"p": _output("writer_deny_policy_json")})
+
+
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_the_writer_deny_output_matches_the_bucket_policys_deny(tmp_path, prefix):
+def test_the_writer_deny_output_matches_the_bucket_policys_deny(prefix):
     """It also denies bucket configuration, so a lifecycle rule cannot expire
     the audit chain, and deletes, which the bucket policy denies this
     module's writer role. Mutation: drop an action or a resource from the
     output."""
-    got = _evaluate(tmp_path, {"p": _output("writer_deny_policy_json")}, key_prefix=prefix,
+    got = _evaluate({"p": _output("writer_deny_policy_json")}, key_prefix=prefix,
                     control_enabled=True)
     policy = json.loads(got["p"])
     statement, policy_deny, configure_deny, delete_deny = policy["Statement"]
@@ -399,35 +427,61 @@ def test_the_writer_deny_output_matches_the_bucket_policys_deny(tmp_path, prefix
 # --- off is the plan from before control existed -------------------------------
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-s3", module_dir=terraform_render.baseline("store-s3"), twice=True)
+NEW = terraform_render.Renders("store-s3", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    return terraform_render.versus_baseline(OLD, NEW, _PAIRS[json.dumps([variables, current or {}], sort_keys=True)])
+
+
+OFF_VARIABLES = [
     REQUIRED,
     {**REQUIRED, "key_prefix": "forgd", "kms_key_arn": "arn:aws:kms:eu-west-1:111111111111:key/k"},
     {**REQUIRED, "writer_role_name": "w", "reader_role_name": "r", "tags": {"team": "sec"}},
-], ids=["defaults", "prefix-and-kms", "names-and-tags"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_resource_renders_as_it_did_before_control(tmp_path, variables, current):
-    """Every resource and data source in the module, rendered in full with a
-    mocked provider, including every statement of the bucket policy, equals
-    the pinned baseline's rendering of the same variables."""
-    assert off_versus_baseline(tmp_path, "store-s3", variables, current) == []
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+ON = {"control_enabled": True, "control_assume_role_policy": "{}"}
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+_register_baseline(REQUIRED, ON)
 
 
 @requires_terraform
-def test_on_the_rendering_shows_the_writer_deny(tmp_path):
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "prefix-and-kms", "names-and-tags"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_resource_renders_as_it_did_before_control(variables, current):
+    """Every resource and data source in the module, rendered in full with a
+    mocked provider, including every statement of the bucket policy, equals
+    the pinned baseline's rendering of the same variables."""
+    assert off_versus_baseline(variables, current) == []
+
+
+@requires_terraform
+def test_on_the_rendering_shows_the_writer_deny():
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-s3", REQUIRED,
-                                {"control_enabled": True, "control_assume_role_policy": "{}"})
+    found = off_versus_baseline(REQUIRED, ON)
     assert any("WriterCannotWriteRuntimeOverrides" in d and d.startswith("data.aws_iam_policy_document.bucket")
                for d in found), found
 
 
 @requires_terraform
-def test_off_the_writer_deny_output_is_null(tmp_path):
+def test_off_the_writer_deny_output_is_null():
     """Off, the bucket policy has no writer Deny, so neither does the output
     a caller attaches to a writer role of its own. Mutation: drop the gate."""
-    # `terraform output -json` leaves a null output out.
-    assert _evaluate(tmp_path, {"p": _output("writer_deny_policy_json")}).get("p") is None
+    assert _evaluate({"p": _output("writer_deny_policy_json")})["p"] is None
 
 
 # --- overrides_writer_lockout --------------------------------------------
@@ -443,24 +497,34 @@ def test_the_writer_lockout_output_is_control_enabled():
     assert _lockout_output() == "var.control_enabled"
 
 
+for _enabled in [False, True]:
+    _register({"lockout": _lockout_output()}, control_enabled=_enabled)
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_lockout_output_tracks_control_enabled(tmp_path, enabled):
-    assert _evaluate(tmp_path, {"lockout": _lockout_output()}, control_enabled=enabled) == {
+def test_the_writer_lockout_output_tracks_control_enabled(enabled):
+    assert _evaluate({"lockout": _lockout_output()}, control_enabled=enabled) == {
         "lockout": enabled}
 
 
 # --- overrides_writer_identities -----------------------------------------
 
 
+WRITER_ARN = "arn:aws:iam::111111111111:role/forgd-verdict-writer"
+WRITER_IDENTITIES = re.search(
+    r"^\s*value\s*=\s*(.+?)\s*$",
+    {labels[0]: inner for k, labels, inner in _blocks(OUTPUTS.read_text()) if k == "output"}[
+        "overrides_writer_identities"], re.M).group(1).replace("aws_iam_role.writer.arn", f'"{WRITER_ARN}"')
+for _enabled in [False, True]:
+    _register({"ids": WRITER_IDENTITIES}, control_enabled=_enabled)
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_identities_are_the_writer_role_only_with_control(tmp_path, enabled):
+def test_the_writer_identities_are_the_writer_role_only_with_control(enabled):
     """What app-ecs and the chart pass the dashboard's verifier. Mutation:
     list the reader or the control role, or drop the gate."""
-    arn = "arn:aws:iam::111111111111:role/forgd-verdict-writer"
-    outputs = {labels[0]: inner for k, labels, inner in _blocks(OUTPUTS.read_text()) if k == "output"}
-    expr = re.search(r"^\s*value\s*=\s*(.+?)\s*$", outputs["overrides_writer_identities"],
-                     re.M).group(1).replace("aws_iam_role.writer.arn", f'"{arn}"')
-    assert _evaluate(tmp_path, {"ids": expr}, control_enabled=enabled) == {
+    arn = WRITER_ARN
+    assert _evaluate({"ids": WRITER_IDENTITIES}, control_enabled=enabled) == {
         "ids": [arn] if enabled else []}

@@ -12,13 +12,12 @@ nothing here calls Azure.
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 from hcl_text import _attr, _blocks, _close, _walk
 
 from forgd_verdict.policy import ENV_OVERRIDES
@@ -204,15 +203,14 @@ def _assignments(body: str) -> dict[str, str]:
             for j, m in enumerate(starts)}
 
 
-def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
-              ref: re.Pattern = _REF, **variables) -> dict:
-    """Every resource the files would create with its instance keys, every
-    local, and every output that is not null, evaluated by terraform with no
-    provider. A resource or data attribute an expression reads, whatever
-    `ref` matches, becomes the string "ref", and a bare resource its
-    instances, each an object whose attributes are "ref"."""
-    root.mkdir(parents=True)
-    (root / "variables.tf").write_text(files["variables.tf"], encoding="utf-8")
+def _evaluation(files: dict[str, str], required: dict | None = None,
+                ref: re.Pattern = _REF, **variables) -> tuple[dict[str, str], dict]:
+    """The provider-free module, and the variables to apply it with, whose
+    outputs are every resource the files would create with its instance
+    keys, every local, and every output of theirs. A resource or data
+    attribute an expression reads, whatever `ref` matches, becomes the
+    string "ref", and a bare resource its instances, each an object whose
+    attributes are "ref"."""
     locals_, resources, outputs, bare = {}, {}, {}, {}
     for k, labels, inner in _blocks(files["main.tf"]):
         if k == "locals":
@@ -242,16 +240,8 @@ def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
              + "".join(f"    {n} = local.{n}\n" for n in locals_) + "  }\n}\n")
     main += "".join(f'output "o_{n}" {{\n  sensitive = true\n  value = {sub(e)}\n}}\n'
                     for n, e in outputs.items())
-    (root / "main.tf").write_text(main, encoding="utf-8")
-    (root / "terraform.tfvars.json").write_text(json.dumps({**(REQUIRED if required is None else required), **variables}),
-                                                   encoding="utf-8")
-    for cmd in (["init", "-input=false", "-no-color"],
-                ["apply", "-auto-approve", "-input=false", "-no-color"]):
-        out = subprocess.run([terraform, f"-chdir={root}", *cmd], capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={root}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {n: v["value"] for n, v in json.loads(out.stdout).items()}
+    return ({"variables.tf": files["variables.tf"], "main.tf": main},
+            {**(REQUIRED if required is None else required), **variables})
 
 
 def test_leaving_the_connector_out_removes_every_mention_of_it():
@@ -262,11 +252,32 @@ def test_leaving_the_connector_out_removes_every_mention_of_it():
         assert "connector" not in code, name
 
 
+EVALS = terraform_render.Evaluations("app-aca")
+
+
+def _outputs(key: str) -> dict:
+    """The case's outputs that are not null, as `terraform output -json` gives them."""
+    return {n: v for n, v in EVALS[key].items() if v is not None}
+
+
+def _add(files: dict[str, str], variables: dict) -> str:
+    return EVALS.add(files, **variables)
+
+
+def _module_files() -> dict[str, str]:
+    return {n: (MODULE / n).read_text(encoding="utf-8") for n in ("main.tf", "variables.tf", "outputs.tf")}
+
+
+PROD = {"prod": "00000000-0000-0000-0000-00000000000b"}
+OFF = _add(*_evaluation(_module_files(), org_ids=PROD))
+OFF_LEFT_OUT = _add(*_evaluation(_left_out(), org_ids=PROD))
+ON_ALL = _add(*_evaluation(_module_files(), **ON))
+LEFT_OUT = _add(*_evaluation(_left_out()))
+
+
 @requires_terraform
-def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out(tmp_path):
-    files = {n: (MODULE / n).read_text(encoding="utf-8") for n in ("main.tf", "variables.tf", "outputs.tf")}
-    got = _evaluate(tmp_path / "off", files, org_ids={"prod": "00000000-0000-0000-0000-00000000000b"})
-    before = _evaluate(tmp_path / "left-out", _left_out(), org_ids={"prod": "00000000-0000-0000-0000-00000000000b"})
+def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out():
+    got, before = _outputs(OFF), _outputs(OFF_LEFT_OUT)
     connector_locals = CONNECTOR_LOCALS
     assert {k: v for k, v in got["locals"].items() if k not in connector_locals} == before["locals"]
     assert {k: v for k, v in got["resources"].items() if k != "azurerm_container_app.connector"} \
@@ -278,10 +289,8 @@ def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out(tmp_pat
 
 
 @requires_terraform
-def test_on_adds_the_connector_and_its_url_and_nothing_else(tmp_path):
-    files = {n: (MODULE / n).read_text(encoding="utf-8") for n in ("main.tf", "variables.tf", "outputs.tf")}
-    got = _evaluate(tmp_path / "on", files, **ON)
-    before = _evaluate(tmp_path / "left-out", _left_out())
+def test_on_adds_the_connector_and_its_url_and_nothing_else():
+    got, before = _outputs(ON_ALL), _outputs(LEFT_OUT)
     assert got["resources"] == {**before["resources"], "azurerm_container_app.connector": ["0"]}
     assert {k: v for k, v in got.items() if k not in ("locals", "resources")} == {
         **{k: v for k, v in before.items() if k not in ("locals", "resources")},
@@ -364,22 +373,21 @@ def test_every_connector_setting_reaches_the_app_under_a_name_it_reads():
 
 # --- the refusals, evaluated by terraform ----------------------------------------
 
-def _harness(root: Path, preconditions: list[tuple[str, str]], new_environment: bool) -> Path:
+def _harness(preconditions: list[tuple[str, str]], new_environment: bool) -> dict[str, str]:
     """variables.tf, the connector's locals and its preconditions, on a
-    terraform_data resource with the connector's own count.
+    terraform_data resource with the connector's own count, with outputs
+    for the resource and for how many connectors are planned.
 
     `new_environment` takes the default domain from a resource not yet
     created, so it is unknown at plan as on the first apply of a real
     environment."""
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
     domain = "terraform_data.environment.output" if new_environment else "var.test_default_domain"
     defs = {n: e.replace("azurerm_container_app_environment.this.default_domain", domain)
             for n, e in _connector_locals().items()}
     checks = "".join(
         f"    precondition {{\n      condition     = {c}\n      error_message = {m}\n    }}\n"
         for c, m in preconditions)
-    (root / "main.tf").write_text(
+    main = (
         'variable "test_default_domain" { type = string }\n'
         # timestamp() is unknown until apply, so the output is too; from
         # Terraform 1.9 a terraform_data output with a known input is known.
@@ -390,71 +398,87 @@ def _harness(root: Path, preconditions: list[tuple[str, str]], new_environment: 
         'resource "terraform_data" "connector" {\n'
         f"  count = {_attr(_connector(), 'count')}\n"
         "  lifecycle {\n" + checks + "  }\n}\n"
-        'output "resource" { value = local.connector_resource }\n',
-        encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={root}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return root
+        'output "resource" { value = local.connector_resource }\n'
+        'output "planned" { value = length(terraform_data.connector) }\n')
+    return {"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main}
 
 
-def _plan(root: Path, **variables) -> subprocess.CompletedProcess:
-    (root / "terraform.tfvars.json").write_text(
-        json.dumps({**REQUIRED, "test_default_domain": DOMAIN, **variables}), encoding="utf-8")
-    return subprocess.run([terraform, f"-chdir={root}", "plan", "-input=false", "-no-color",
-                           "-lock=false", "-refresh=false"],
-                          capture_output=True, text=True, timeout=120)
+# Plans, as `terraform plan` makes them: a precondition that reads the
+# unknown domain of a new environment is left to apply.
+PLANS = terraform_render.Evaluations("app-aca-connector", command="plan")
+HARNESSES = {new: _harness(_preconditions(), new) for new in (False, True)}
+
+
+def _plan(files: dict[str, str], **variables) -> str:
+    """The key in PLANS of `files` planned with the required variables and `variables`."""
+    return PLANS.add(files, **{**REQUIRED, "test_default_domain": DOMAIN, **variables})
+
+
+def _accepted(key: str) -> dict:
+    """The plan's known outputs; fails if terraform refused it."""
+    errors = PLANS.refused(key)
+    assert errors is None, errors
+    return PLANS[key]
+
+
+def _refused(key: str) -> str:
+    """Terraform's errors for the plan, whitespace flattened; fails if it planned."""
+    errors = PLANS.refused(key)
+    assert errors is not None, PLANS[key]
+    return _flat(errors)
 
 
 def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
-@pytest.fixture(scope="module")
-def harnesses(tmp_path_factory):
-    root = tmp_path_factory.mktemp("aca")
-    return {new: _harness(root / ("new" if new else "existing"), _preconditions(), new)
-            for new in (False, True)}
+OFF_PLANS = {new: _plan(HARNESSES[new]) for new in (False, True)}
 
 
 @requires_terraform
 @pytest.mark.parametrize("new", [False, True])
-def test_the_connector_off_plans_with_nothing_set(harnesses, new):
-    out = _plan(harnesses[new])
-    assert out.returncode == 0, out.stderr
-    assert "terraform_data.connector" not in out.stdout
+def test_the_connector_off_plans_with_nothing_set(new):
+    assert _accepted(OFF_PLANS[new])["planned"] == 0
+
+
+ON_PLANS = {new: _plan(HARNESSES[new], **ON) for new in (False, True)}
 
 
 @requires_terraform
 @pytest.mark.parametrize("new", [False, True])
-def test_the_connector_on_plans_and_derives_the_resource(harnesses, new):
-    out = _plan(harnesses[new], **ON)
-    assert out.returncode == 0, out.stderr
-    assert "terraform_data.connector[0] will be created" in out.stdout
+def test_the_connector_on_plans_and_derives_the_resource(new):
+    got = _accepted(ON_PLANS[new])
+    assert got["planned"] == 1, got
     if not new:
-        assert f'resource = "{DERIVED}"' in out.stdout
+        assert got["resource"] == DERIVED, got
+
+
+MATCHING = _plan(HARNESSES[False], **ON, connector_resource=DERIVED)
 
 
 @requires_terraform
-def test_the_resource_may_be_given_when_it_matches(harnesses):
-    out = _plan(harnesses[False], **ON, connector_resource=DERIVED)
-    assert out.returncode == 0, out.stderr
+def test_the_resource_may_be_given_when_it_matches():
+    _accepted(MATCHING)
+
+
+ISSUERS = _plan(HARNESSES[False], **{
+    **ON, "connector_issuer": "", "connector_jwks_url": "", "connector_audience": [],
+    "connector_issuers": [{"issuer": ON["connector_issuer"],
+                           "jwks_url": ON["connector_jwks_url"], "audience": ["a"]}]})
 
 
 @requires_terraform
-def test_issuers_stand_in_for_the_single_issuer(harnesses):
-    out = _plan(harnesses[False], **{
-        **ON, "connector_issuer": "", "connector_jwks_url": "", "connector_audience": [],
-        "connector_issuers": [{"issuer": ON["connector_issuer"],
-                               "jwks_url": ON["connector_jwks_url"], "audience": ["a"]}]})
-    assert out.returncode == 0, out.stderr
+def test_issuers_stand_in_for_the_single_issuer():
+    _accepted(ISSUERS)
+
+
+POLICY_SCOPE = _plan(HARNESSES[False], **{**ON, "connector_required_scope": ""},
+                     policy_yaml="version: 1\nconnector:\n  required_scope: findings.read\n")
 
 
 @requires_terraform
-def test_the_required_scope_may_come_from_policy_yaml(harnesses):
-    out = _plan(harnesses[False], **{**ON, "connector_required_scope": ""},
-                policy_yaml="version: 1\nconnector:\n  required_scope: findings.read\n")
-    assert out.returncode == 0, out.stderr
+def test_the_required_scope_may_come_from_policy_yaml():
+    _accepted(POLICY_SCOPE)
 
 
 # Each case trips exactly one precondition, named by a fragment of its
@@ -494,52 +518,65 @@ REFUSALS = {
 }
 
 
+CUSTOM_RESOURCE = f"https://{CUSTOM}/mcp"
+ON_CUSTOM = {new: _plan(HARNESSES[new], **ON, connector_custom_host=CUSTOM, connector_resource=CUSTOM_RESOURCE)
+             for new in (False, True)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("new", [False, True])
-def test_a_resource_on_the_custom_host_is_accepted_and_is_the_url(harnesses, new):
-    resource = f"https://{CUSTOM}/mcp"
-    out = _plan(harnesses[new], **ON, connector_custom_host=CUSTOM, connector_resource=resource)
-    assert out.returncode == 0, out.stderr
-    assert f'resource = "{resource}"' in out.stdout
+def test_a_resource_on_the_custom_host_is_accepted_and_is_the_url(new):
+    got = _accepted(ON_CUSTOM[new])
+    assert got["resource"] == CUSTOM_RESOURCE, got
+
+
+BAD_HOSTS = {host: _plan(HARNESSES[False], **ON, connector_custom_host=host,
+                         connector_resource=f"https://{host}/mcp")
+             for host in ["https://mcp.example.com", "MCP.example.com", "mcp.example.com/mcp",
+                          "mcp.example.com:443", "mcp"]}
 
 
 @requires_terraform
-@pytest.mark.parametrize("host", ["https://mcp.example.com", "MCP.example.com", "mcp.example.com/mcp",
-                                  "mcp.example.com:443", "mcp"])
-def test_the_custom_host_must_be_a_bare_lowercase_hostname(harnesses, host):
-    out = _plan(harnesses[False], **ON, connector_custom_host=host,
-                connector_resource=f"https://{host}/mcp")
-    assert out.returncode != 0, out.stdout
-    assert "must be a lowercase hostname" in _flat(out.stderr), out.stderr
+@pytest.mark.parametrize("host", list(BAD_HOSTS))
+def test_the_custom_host_must_be_a_bare_lowercase_hostname(host):
+    assert "must be a lowercase hostname" in _refused(BAD_HOSTS[host])
+
+
+UNKNOWN_DOMAIN = _plan(HARNESSES[True], **ON, connector_resource="https://mcp.example.com/mcp")
 
 
 @requires_terraform
-def test_an_explicit_resource_is_matched_at_apply_while_the_domain_is_unknown(harnesses):
+def test_an_explicit_resource_is_matched_at_apply_while_the_domain_is_unknown():
     """On a new environment the default domain is unknown at plan, so the
     mismatch that `another host` refuses at plan is left to apply."""
-    out = _plan(harnesses[True], **ON, connector_resource="https://mcp.example.com/mcp")
-    assert out.returncode == 0, out.stderr
+    _accepted(UNKNOWN_DOMAIN)
+
+
+REFUSED = {case: _plan(HARNESSES[new], **{**ON, **variables})
+           for case, (new, variables, _) in REFUSALS.items()}
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_fires(harnesses, case):
-    new, variables, fragment = REFUSALS[case]
-    out = _plan(harnesses[new], **{**ON, **variables})
-    assert out.returncode != 0, out.stdout
-    assert fragment in _flat(out.stderr), out.stderr
+def test_each_refusal_fires(case):
+    assert REFUSALS[case][2] in _refused(REFUSED[case])
+
+
+def _kept(fragment: str) -> list[tuple[str, str]]:
+    return [(c, m) for c, m in _preconditions() if fragment not in m]
+
+
+WITHOUT_ITS_GUARD = {case: _plan(_harness(_kept(fragment), new), **{**ON, **variables})
+                     for case, (new, variables, fragment) in REFUSALS.items()}
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_is_its_own_precondition(tmp_path, case):
+def test_each_refusal_is_its_own_precondition(case):
     """Drop the precondition the case names and the same plan goes through,
     so no case passes on the back of a different guard."""
-    new, variables, fragment = REFUSALS[case]
-    kept = [(c, m) for c, m in _preconditions() if fragment not in m]
-    assert len(kept) == 10, case
-    out = _plan(_harness(tmp_path, kept, new), **{**ON, **variables})
-    assert out.returncode == 0, out.stderr
+    assert len(_kept(REFUSALS[case][2])) == 10, case
+    _accepted(WITHOUT_ITS_GUARD[case])
 
 
 def test_every_precondition_has_a_refusal():

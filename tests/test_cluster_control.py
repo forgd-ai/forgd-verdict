@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 import test_cluster_connector as conn
 import test_cluster_eks as eks
 import test_cluster_gke as gke
@@ -35,18 +35,25 @@ def test_the_control_is_off_by_default(module):
     assert _attr(conn._variable(module, "control_service_account"), "default") == '"forgd-verdict-control"'
 
 
-def _evaluate_conditions(module: Path, conditions: list[str], required: dict, root: Path, **variables) -> list[bool]:
-    shutil.copy(module / "variables.tf", root / "variables.tf")
-    (root / "main.tf").write_text("".join(
-        f'output "c{i}" {{\n  value = {c}\n}}\n' for i, c in enumerate(conditions)), encoding="utf-8")
-    (root / "terraform.tfvars.json").write_text(json.dumps({**required, **variables}), encoding="utf-8")
-    for cmd in (["init", "-input=false", "-no-color"], ["apply", "-auto-approve", "-input=false", "-no-color"]):
-        out = subprocess.run([terraform, f"-chdir={root}", *cmd], capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={root}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    got = json.loads(out.stdout)
-    return [got[f"c{i}"]["value"] for i in range(len(conditions))]
+EVALS = terraform_render.Evaluations("cluster-control")
+
+
+def _evaluate_conditions(module: Path, conditions: list[str], required: dict, **variables) -> str:
+    """The key in EVALS whose outputs c0, c1, ... are each condition's value
+    with the module's variables.tf, `required` and `variables`."""
+    return EVALS.add({"variables.tf": (module / "variables.tf").read_text(encoding="utf-8"),
+                      "main.tf": "".join(f'output "c{i}" {{\n  value = {c}\n}}\n'
+                                         for i, c in enumerate(conditions))},
+                     **{**required, **variables})
+
+
+def _conditions_held(key: str) -> list[bool]:
+    got = EVALS[key]
+    return [got[f"c{i}"] for i in range(len(got))]
+
+
+def _case(variables: dict) -> str:
+    return json.dumps(variables, sort_keys=True)
 
 
 # --- cluster-aks ---------------------------------------------------------------
@@ -56,15 +63,17 @@ AKS_CONTROL_ID = ("/subscriptions/0/resourceGroups/rg/providers/"
 AKS_ON = {"control_enabled": True, "control_identity_id": AKS_CONTROL_ID, "control_service_account": CONTROL_SA}
 
 
+AKS_CREDENTIALS = conn._aks_evaluate(**AKS_ON)
+
+
 @requires_terraform
-def test_aks_enabled_adds_only_the_control_credential(tmp_path):
-    got = conn._aks_evaluate(tmp_path, **AKS_ON)
+def test_aks_enabled_adds_only_the_control_credential():
+    got = conn.EVALS[AKS_CREDENTIALS]["credentials"]
     assert got == {**conn._aks_before(), "control": {
         "parent": AKS_CONTROL_ID, "subject": f"system:serviceaccount:forgd:{CONTROL_SA}"}}
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables,ok", [
+AKS_REFUSALS = [
     ({}, True),
     ({"control_identity_id": ""}, False),
     ({"control_identity_id": conn.AKS_REQUIRED["reader_identity_id"]}, False),
@@ -73,12 +82,24 @@ def test_aks_enabled_adds_only_the_control_credential(tmp_path):
     ({"control_service_account": "forgd-verdict-writer"}, False),
     ({"control_service_account": "fv-connector", "connector_enabled": True,
       "connector_service_account": "fv-connector"}, False),
-])
-def test_aks_refuses_a_control_identity_or_account_that_is_not_its_own(tmp_path, variables, ok):
+]
+
+
+def _aks_control_conditions() -> list[str]:
     [lifecycle] = _walk(conn._aks_credentials()["control"], "lifecycle")
-    conditions = [_attr(b, "condition") for b in _walk(lifecycle, "precondition")]
-    assert len(conditions) == 2
-    got = _evaluate_conditions(conn.AKS, conditions, conn.AKS_REQUIRED, tmp_path, **{**AKS_ON, **variables})
+    return [_attr(b, "condition") for b in _walk(lifecycle, "precondition")]
+
+
+AKS_HELD = {_case(v): _evaluate_conditions(conn.AKS, _aks_control_conditions(), conn.AKS_REQUIRED,
+                                           **{**AKS_ON, **v})
+            for v, _ in AKS_REFUSALS}
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables,ok", AKS_REFUSALS)
+def test_aks_refuses_a_control_identity_or_account_that_is_not_its_own(variables, ok):
+    assert len(_aks_control_conditions()) == 2
+    got = _conditions_held(AKS_HELD[_case(variables)])
     assert all(got) is ok, (variables, got)
 
 
@@ -88,17 +109,19 @@ GKE_CONTROL = "forgd-dashboard-control@example-project.iam.gserviceaccount.com"
 GKE_ON = {"control_enabled": True, "control_email": GKE_CONTROL, "control_service_account": CONTROL_SA}
 
 
+GKE_BINDINGS = gke._bindings(**GKE_ON)
+
+
 @requires_terraform
-def test_gke_enabled_adds_only_the_control_binding(tmp_path):
-    got = gke._bindings(tmp_path, **GKE_ON)
+def test_gke_enabled_adds_only_the_control_binding():
+    got = gke.EVALS[GKE_BINDINGS]["bindings"]
     assert got == {**conn._gke_before(), "control": {
         "service_account_id": f"projects/example-project/serviceAccounts/{GKE_CONTROL}",
         "role": "roles/iam.workloadIdentityUser",
         "member": f"serviceAccount:example-project.svc.id.goog[forgd/{CONTROL_SA}]"}}
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables,ok", [
+GKE_REFUSALS = [
     ({}, True),
     ({"control_email": ""}, False),
     ({"control_email": gke.REQUIRED["reader_email"]}, False),
@@ -108,12 +131,25 @@ def test_gke_enabled_adds_only_the_control_binding(tmp_path):
     ({"control_service_account": "fv-connector", "connector_enabled": True,
       "connector_service_account": "fv-connector"}, False),
     ({"control_enabled": False, "control_email": ""}, True),
-])
-def test_gke_refuses_a_control_account_that_is_not_its_own(tmp_path, variables, ok):
-    conditions = [_attr(b, "condition") for b in _walk(gke._binding(), "precondition")
-                  if "control" in _attr(b, "condition")]
+]
+
+
+def _gke_control_conditions() -> list[str]:
+    return [_attr(b, "condition") for b in _walk(gke._binding(), "precondition")
+            if "control" in _attr(b, "condition")]
+
+
+GKE_HELD = {_case(v): _evaluate_conditions(gke.MODULE, _gke_control_conditions(), gke.REQUIRED,
+                                           **{**GKE_ON, **v})
+            for v, _ in GKE_REFUSALS}
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables,ok", GKE_REFUSALS)
+def test_gke_refuses_a_control_account_that_is_not_its_own(variables, ok):
+    conditions = _gke_control_conditions()
     assert len(conditions) == 2, conditions
-    got = _evaluate_conditions(gke.MODULE, conditions, gke.REQUIRED, tmp_path, **{**GKE_ON, **variables})
+    got = _conditions_held(GKE_HELD[_case(variables)])
     assert all(got) is ok, (variables, got)
 
 
@@ -123,18 +159,24 @@ EKS_CONTROL = "arn:aws:iam::123456789012:role/control"
 EKS_ON = {"control_enabled": True, "control_role_arn": EKS_CONTROL, "control_service_account": CONTROL_SA}
 
 
+EKS_TRUST = eks._evaluate({r: f'local.pod_identity_trust["{r}"]'
+                           for r in ("writer", "reader", "lb_controller", "control")}, **EKS_ON)
+
+
 @requires_terraform
-def test_eks_control_trust_names_the_control_account_only(tmp_path):
-    exprs = {r: f'local.pod_identity_trust["{r}"]' for r in ("writer", "reader", "lb_controller", "control")}
-    got = {r: json.loads(v) for r, v in eks._evaluate(tmp_path, exprs, **EKS_ON).items()}
+def test_eks_control_trust_names_the_control_account_only():
+    got = {r: json.loads(v) for r, v in eks.EVALS[EKS_TRUST].items()}
     assert got["control"] == conn._pod_trust("forgd", CONTROL_SA)
     assert got["reader"] == conn._pod_trust("forgd", "forgd-verdict-reader")
     assert got["writer"] == conn._pod_trust("forgd", "forgd-verdict-writer")
 
 
+EKS_IRSA = conn._irsa_subjects(**EKS_ON)
+
+
 @requires_terraform
-def test_eks_irsa_adds_only_the_control_subject(tmp_path):
-    got = conn._irsa_subjects(tmp_path, **EKS_ON)
+def test_eks_irsa_adds_only_the_control_subject():
+    got = eks.EVALS[EKS_IRSA]["subjects"]
     assert got == {
         "writer": ["system:serviceaccount:forgd:forgd-verdict-writer"],
         "reader": ["system:serviceaccount:forgd:forgd-verdict-reader"],
@@ -160,8 +202,7 @@ def test_eks_control_trust_output_is_null_unless_enabled():
         ': local.pod_identity_trust["control"]) : null')
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables,ok", [
+EKS_REFUSALS = [
     ({}, True),
     ({"control_role_arn": ""}, False),
     ({"control_role_arn": eks.REQUIRED["reader_role_arn"]}, False),
@@ -171,20 +212,29 @@ def test_eks_control_trust_output_is_null_unless_enabled():
     ({"control_service_account": "fv-connector", "connector_enabled": True,
       "connector_service_account": "fv-connector"}, False),
     ({"control_enabled": False, "control_role_arn": ""}, True),
-])
-def test_eks_refuses_a_control_role_or_account_that_is_not_its_own(tmp_path, variables, ok):
-    got = eks._evaluate(tmp_path, {"a": "local.control_ok", "b": "local.control_sa_ok"}, **{**EKS_ON, **variables})
-    assert (got["a"] and got["b"]) is ok, (variables, got)
+]
+EKS_HELD = {_case(v): eks._evaluate({"a": "local.control_ok", "b": "local.control_sa_ok"}, **{**EKS_ON, **v})
+            for v, _ in EKS_REFUSALS}
 
 
 @requires_terraform
-@pytest.mark.parametrize("mode", ["pod_identity", "irsa"])
-def test_eks_hint_names_the_control_account_only_when_enabled(tmp_path, mode):
-    (tmp_path / "off").mkdir()
-    (tmp_path / "on").mkdir()
-    off = yaml.safe_load(eks._evaluate(tmp_path / "off", ["helm_values_hint"], identity_mode=mode)["helm_values_hint"])
-    on = yaml.safe_load(eks._evaluate(tmp_path / "on", ["helm_values_hint"], identity_mode=mode,
-                                      **EKS_ON)["helm_values_hint"])
+@pytest.mark.parametrize("variables,ok", EKS_REFUSALS)
+def test_eks_refuses_a_control_role_or_account_that_is_not_its_own(variables, ok):
+    got = eks.EVALS[EKS_HELD[_case(variables)]]
+    assert (got["a"] and got["b"]) is ok, (variables, got)
+
+
+EKS_HINTS = {mode: (eks._evaluate(["helm_values_hint"], identity_mode=mode),
+                    eks._evaluate(["helm_values_hint"], identity_mode=mode, **EKS_ON))
+             for mode in ["pod_identity", "irsa"]}
+
+
+@requires_terraform
+@pytest.mark.parametrize("mode", list(EKS_HINTS))
+def test_eks_hint_names_the_control_account_only_when_enabled(mode):
+    off_key, on_key = EKS_HINTS[mode]
+    off = yaml.safe_load(eks.EVALS[off_key]["helm_values_hint"])
+    on = yaml.safe_load(eks.EVALS[on_key]["helm_values_hint"])
     assert "control" not in off["serviceAccounts"]
     control = on["serviceAccounts"].pop("control")
     assert on == off

@@ -11,10 +11,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 from hcl_text import _blocks, _bracket, _close, _top_level, _walk
 from terraform_render import Renders
 from test_app_ecs import SECRET_NAMES, SECRET_PREFIXES
@@ -287,29 +287,31 @@ def test_the_store_members_are_the_accounts_own_member_strings():
         'var.dashboard_admins_enabled ? { dashboard = google_service_account.role["dashboard"].member } : {}')
 
 
-@requires_terraform
-@pytest.mark.parametrize("intake", [False, True])
-def test_the_writer_roles_are_every_role_but_the_dashboard(tmp_path, intake):
-    """Evaluated by terraform with no provider, from the module's own locals."""
+EVALS = terraform_render.Evaluations("app-cloudrun")
+
+
+def _writer_roles_module() -> dict[str, str]:
+    """The module's own names, roles and writer_roles locals, with no provider."""
     defs = _locals()
-    main = (
+    return {"main.tf": (
         'variable "enable_intake" { type = bool }\n'
         'variable "name_prefix" { type = string }\n'
         "locals {\n" + "".join(f"  {n} = {defs[n].strip()}\n" for n in ("names", "roles", "writer_roles"))
         + "}\n"
-        'output "writer_roles" {\n  value = local.writer_roles\n}\n'
-    )
-    (tmp_path / "main.tf").write_text(main, encoding="utf-8")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps(
-        {"enable_intake": intake, "name_prefix": "forgd-verdict"}), encoding="utf-8")
-    for args in (["init", "-input=false"], ["apply", "-auto-approve", "-input=false"]):
-        out = subprocess.run([terraform, f"-chdir={tmp_path}", *args, "-no-color"],
-                             capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, out.stderr
-    got = json.loads(subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                                    capture_output=True, text=True, timeout=60, check=True).stdout)
+        'output "writer_roles" {\n  value = local.writer_roles\n}\n')}
+
+
+WRITER_ROLES = {intake: EVALS.add(_writer_roles_module(), enable_intake=intake, name_prefix="forgd-verdict")
+                for intake in (False, True)}
+
+
+@requires_terraform
+@pytest.mark.parametrize("intake", [False, True])
+def test_the_writer_roles_are_every_role_but_the_dashboard(intake):
+    """Evaluated by terraform with no provider, from the module's own locals."""
+    got = EVALS[WRITER_ROLES[intake]]
     writers = ["verdict", "collector", "intake", "ingest"] if intake else ["verdict", "collector", "ingest"]
-    assert sorted(got["writer_roles"]["value"]) == sorted(writers), got
+    assert sorted(got["writer_roles"]) == sorted(writers), got
 
 
 def test_each_account_reads_only_its_own_secrets_one_binding_per_secret():
@@ -566,9 +568,17 @@ def _left_out() -> dict[str, str]:
     return {"main.tf": main, "variables.tf": variables, "outputs.tf": outputs}
 
 
-def _evaluate(root: Path, files: dict[str, str], **variables) -> dict:
+def _evaluate(files: dict[str, str], **variables) -> str:
+    """The key in EVALS of aca._evaluation over `files`, with this module's
+    required variables and references."""
     import test_app_aca as aca
-    return aca._evaluate(root, files, required=REQUIRED, ref=REF, **variables)
+    module, given = aca._evaluation(files, required=REQUIRED, ref=REF, **variables)
+    return EVALS.add(module, **given)
+
+
+def _evaluated(key: str) -> dict:
+    """The case's outputs that are not null, as `terraform output -json` gives them."""
+    return {n: v for n, v in EVALS[key].items() if v is not None}
 
 
 def _connector() -> str:
@@ -611,13 +621,19 @@ def test_nothing_outside_the_connector_depends_on_it_but_reader_members():
     assert _attr(_outputs()["connector_url"], "value") == "var.connector_enabled ? local.connector_resource : null"
 
 
+def _off_extra(intake: bool) -> dict:
+    return {"enable_intake": intake, "org_ids": {"primary": "00000000-0000-0000-0000-00000000000a", "prod": "00000000-0000-0000-0000-00000000000b"},
+            "metrics_token_secret_id": SECRET + "metrics"}
+
+
+OFF = {intake: (_evaluate(_files(), **_off_extra(intake)), _evaluate(_left_out(), **_off_extra(intake)))
+       for intake in (False, True)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("intake", [False, True])
-def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out(tmp_path, intake):
-    extra = {"enable_intake": intake, "org_ids": {"primary": "00000000-0000-0000-0000-00000000000a", "prod": "00000000-0000-0000-0000-00000000000b"},
-             "metrics_token_secret_id": SECRET + "metrics"}
-    got = _evaluate(tmp_path / "off", _files(), **extra)
-    before = _evaluate(tmp_path / "left-out", _left_out(), **extra)
+def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out(intake):
+    got, before = (_evaluated(k) for k in OFF[intake])
     assert {k: v for k, v in got["locals"].items() if k not in CONNECTOR_LOCALS} == before["locals"]
     assert {k: v for k, v in got["resources"].items() if k not in CONNECTOR_RESOURCES} == before["resources"]
     assert all(got["resources"][r] == [] for r in CONNECTOR_RESOURCES), got["resources"]
@@ -626,10 +642,12 @@ def test_off_evaluates_exactly_as_the_module_with_the_connector_left_out(tmp_pat
     assert "o_connector_url" not in got and "o_connector_service_name" not in got
 
 
+ON_ALL, LEFT_OUT = _evaluate(_files(), **ON), _evaluate(_left_out())
+
+
 @requires_terraform
-def test_on_adds_the_connector_on_a_reader_account_and_nothing_else(tmp_path):
-    got = _evaluate(tmp_path / "on", _files(), **ON)
-    before = _evaluate(tmp_path / "left-out", _left_out())
+def test_on_adds_the_connector_on_a_reader_account_and_nothing_else():
+    got, before = _evaluated(ON_ALL), _evaluated(LEFT_OUT)
     assert got["resources"] == {**before["resources"], **{r: ["0"] for r in CONNECTOR_RESOURCES}}
     # A reader, not a writer, and no secret access.
     assert got["o_reader_members"] == {**before["o_reader_members"], "connector": "ref"}
@@ -680,14 +698,17 @@ CHART_ONLY = {"PORT": "Cloud Run sets it to the container port",
               "FORGD_VERDICT_POLICY": "the chart mounts policy.yaml; this module inlines it"}
 
 
+EVERY_SETTING = _evaluate(_files(), **ALL, org_ids={"primary": "00000000-0000-0000-0000-00000000000a"})
+
+
 @requires_terraform
-def test_the_environment_is_the_charts_connector_environment(tmp_path):
+def test_the_environment_is_the_charts_connector_environment():
     import helm_render
     if helm_render.helm is None:
         pytest.skip("helm is not installed")
     from forgd_verdict.policy import ENV_OVERRIDES
 
-    got = _evaluate(tmp_path / "all", _files(), **ALL, org_ids={"primary": "00000000-0000-0000-0000-00000000000a"})["locals"]
+    got = _evaluated(EVERY_SETTING)["locals"]
     env = {**got["base_env"], **got["connector_env"]}
     rendered = set(helm_render.env_of(helm_render.pod_specs(helm_render.render(*helm_render.CONNECTOR_ALL))["connector"]))
     assert set(env) ^ rendered == {"FORGD_POLICY_INLINE_GZ"} | set(CHART_ONLY), set(env) ^ rendered
@@ -708,18 +729,17 @@ def _preconditions() -> list[tuple[str, str]]:
     return out
 
 
-def _harness(root: Path, preconditions: list[tuple[str, str]]) -> Path:
+def _harness(preconditions: list[tuple[str, str]]) -> dict[str, str]:
     """variables.tf, the connector's locals and its preconditions, on a
-    terraform_data resource with the connector's own count."""
+    terraform_data resource with the connector's own count, with outputs
+    for the resource and for how many connectors are planned."""
     import test_app_aca as aca
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
     defs = {n: e for block in (inner for k, _, inner in _blocks(_text()) if k == "locals")
             for n, e in aca._assignments(block).items() if n in CONNECTOR_LOCALS}
     assert set(defs) == CONNECTOR_LOCALS, sorted(defs)
     checks = "".join(f"    precondition {{\n      condition     = {c}\n      error_message = {m}\n    }}\n"
                      for c, m in preconditions)
-    (root / "main.tf").write_text(
+    main = (
         'variable "test_project_number" { type = string }\n'
         "locals {\n" + "".join(
             f"  {n} = {e.replace('data.google_project.this.number', 'var.test_project_number')}\n"
@@ -727,50 +747,60 @@ def _harness(root: Path, preconditions: list[tuple[str, str]]) -> Path:
         'resource "terraform_data" "connector" {\n'
         f"  count = {_attr(_connector(), 'count')}\n"
         "  lifecycle {\n" + checks + "  }\n}\n"
-        'output "resource" { value = local.connector_resource }\n',
-        encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={root}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return root
+        'output "resource" { value = local.connector_resource }\n'
+        'output "planned" { value = length(terraform_data.connector) }\n')
+    return {"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main}
 
 
-def _plan(root: Path, **variables) -> subprocess.CompletedProcess:
-    (root / "terraform.tfvars.json").write_text(
-        json.dumps({**REQUIRED, "test_project_number": PROJECT_NUMBER, **variables}), encoding="utf-8")
-    return subprocess.run([terraform, f"-chdir={root}", "plan", "-input=false", "-no-color",
-                           "-lock=false", "-refresh=false"], capture_output=True, text=True, timeout=120)
+PLANS = terraform_render.Evaluations("app-cloudrun-connector", command="plan")
+HARNESS = _harness(_preconditions())
 
 
-@pytest.fixture(scope="module")
-def harness(tmp_path_factory):
-    return _harness(tmp_path_factory.mktemp("cloudrun"), _preconditions())
+def _plan(files: dict[str, str], **variables) -> str:
+    """The key in PLANS of `files` planned with the required variables and `variables`."""
+    return PLANS.add(files, **{**REQUIRED, "test_project_number": PROJECT_NUMBER, **variables})
 
 
-@requires_terraform
-def test_the_connector_off_plans_with_nothing_set(harness):
-    out = _plan(harness)
-    assert out.returncode == 0, out.stderr
-    assert "terraform_data.connector" not in out.stdout
+def _planned(key: str) -> dict:
+    """The plan's outputs; fails if terraform refused it."""
+    errors = PLANS.refused(key)
+    assert errors is None, errors
+    return PLANS[key]
 
 
-@requires_terraform
-def test_the_connector_on_derives_the_deterministic_url_at_plan(harness):
-    out = _plan(harness, **ON)
-    assert out.returncode == 0, out.stderr
-    assert f'resource = "{DERIVED}"' in out.stdout
+def _plan_refused(key: str) -> str:
+    """Terraform's errors for the plan, whitespace flattened; fails if it planned."""
+    errors = PLANS.refused(key)
+    assert errors is not None, PLANS[key]
+    return " ".join(errors.split())
+
+
+NOTHING_SET, CONNECTOR_ON = _plan(HARNESS), _plan(HARNESS, **ON)
 
 
 @requires_terraform
-@pytest.mark.parametrize("variables", [
-    {"connector_resource": DERIVED},
-    {"connector_issuer": "", "connector_jwks_url": "", "connector_audience": [],
-     "connector_issuers": ALL["connector_issuers"]},
-    {"connector_required_scope": "", "policy_yaml": "connector:\n  required_scope: findings.read\n"},
-], ids=["the derived url given", "issuers", "a scope from policy.yaml"])
-def test_the_connector_on_accepts(harness, variables):
-    out = _plan(harness, **{**ON, **variables})
-    assert out.returncode == 0, out.stderr
+def test_the_connector_off_plans_with_nothing_set():
+    assert _planned(NOTHING_SET)["planned"] == 0
+
+
+@requires_terraform
+def test_the_connector_on_derives_the_deterministic_url_at_plan():
+    assert _planned(CONNECTOR_ON)["resource"] == DERIVED
+
+
+ACCEPTED = {name: _plan(HARNESS, **{**ON, **variables}) for name, variables in {
+    "the derived url given": {"connector_resource": DERIVED},
+    "issuers": {"connector_issuer": "", "connector_jwks_url": "", "connector_audience": [],
+                "connector_issuers": ALL["connector_issuers"]},
+    "a scope from policy.yaml": {"connector_required_scope": "",
+                                 "policy_yaml": "connector:\n  required_scope: findings.read\n"},
+}.items()}
+
+
+@requires_terraform
+@pytest.mark.parametrize("name", list(ACCEPTED))
+def test_the_connector_on_accepts(name):
+    _planned(ACCEPTED[name])
 
 
 # Each case trips exactly one precondition, named by a fragment of its message.
@@ -802,25 +832,30 @@ REFUSALS = {
 }
 
 
-@requires_terraform
-@pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_fires_at_plan(harness, case):
-    variables, fragment = REFUSALS[case]
-    out = _plan(harness, **{**ON, **variables})
-    assert out.returncode != 0, out.stdout
-    assert fragment in " ".join(out.stderr.split()), out.stderr
+REFUSED = {case: _plan(HARNESS, **{**ON, **variables}) for case, (variables, _) in REFUSALS.items()}
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_is_its_own_precondition(tmp_path, case):
+def test_each_refusal_fires_at_plan(case):
+    assert REFUSALS[case][1] in _plan_refused(REFUSED[case])
+
+
+def _kept(fragment: str) -> list[tuple[str, str]]:
+    return [(c, m) for c, m in _preconditions() if fragment not in m]
+
+
+WITHOUT_ITS_GUARD = {case: _plan(_harness(_kept(fragment)), **{**ON, **variables})
+                     for case, (variables, fragment) in REFUSALS.items()}
+
+
+@requires_terraform
+@pytest.mark.parametrize("case", sorted(REFUSALS))
+def test_each_refusal_is_its_own_precondition(case):
     """Drop the precondition the case names and the same plan goes through,
     so no case passes on the back of a different guard."""
-    variables, fragment = REFUSALS[case]
-    kept = [(c, m) for c, m in _preconditions() if fragment not in m]
-    assert len(kept) == 9, case
-    out = _plan(_harness(tmp_path, kept), **{**ON, **variables})
-    assert out.returncode == 0, out.stderr
+    assert len(_kept(REFUSALS[case][1])) == 9, case
+    _planned(WITHOUT_ITS_GUARD[case])
 
 
 def test_every_precondition_has_a_refusal():

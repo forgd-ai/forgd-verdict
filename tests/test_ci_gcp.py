@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
+import tempfile
 import textwrap
 from pathlib import Path
 
 import pytest
+import terraform_render
 import yaml
 from hcl_text import _attr, _blocks, _close
 
@@ -284,35 +285,52 @@ CLOUDRUN = {
 }
 
 
-def _apply(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    """`terraform apply` of variables.tf alone, which runs the variables'
-    validations and needs no provider."""
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return subprocess.run([terraform, f"-chdir={tmp_path}", "apply", "-auto-approve", "-input=false", "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+EVALS = terraform_render.Evaluations("ci-gcp")
+_KEYS: dict[str, str] = {}
+
+
+def _apply(**variables) -> str:
+    """The key in EVALS of variables.tf alone, given REQUIRED and
+    `variables`: it runs the variables' validations and needs no provider.
+    Every case is first asked for at import, which registers it; asking
+    again gives the same key."""
+    case = {**REQUIRED, **variables}
+    seen = json.dumps(case, sort_keys=True)
+    if seen not in _KEYS:
+        _KEYS[seen] = EVALS.add({"variables.tf": _text(VARIABLES)}, **case)
+    return _KEYS[seen]
+
+
+def _accepted(key: str) -> None:
+    assert EVALS.refused(key) is None, EVALS.refused(key)
+
+
+def _refused(key: str) -> str:
+    errors = EVALS.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return errors
+
+
+def _overrides(block: str, kind: str, name: str) -> dict:
+    if kind == "google_iam_workload_identity_pool":
+        return {"name": "projects/1/locations/global/workloadIdentityPools/p",
+                "workload_identity_pool_id": "p"}
+    return terraform_render._google(block, kind, name)
+
+
+RENDER_CONFIG = {"providers": ["google"], "mock_data": {}, "overrides": _overrides}
+RENDERED = terraform_render.Renders("ci-gcp", {**REQUIRED, "cloudrun": CLOUDRUN},
+                                    module_dir=MODULE, **RENDER_CONFIG)
+PROVIDER_ENVIRONMENTS = {environment: RENDERED.add(**({"github_environment": environment} if environment else {}))
+                         for environment in [None, "acme-deploy"]}
 
 
 @requires_terraform
-@pytest.mark.parametrize("environment", [None, "acme-deploy"])
-def test_the_provider_admits_the_environment_the_input_names(tmp_path, environment):
+@pytest.mark.parametrize("environment", list(PROVIDER_ENVIRONMENTS))
+def test_the_provider_admits_the_environment_the_input_names(environment):
     """Rendered with a mocked provider: unset, the condition names the default;
     set, it names the input and not the default."""
-    from terraform_render import _google, plugin_dir, render_once
-
-    def overrides(block: str, kind: str, name: str) -> dict:
-        if kind == "google_iam_workload_identity_pool":
-            return {"name": "projects/1/locations/global/workloadIdentityPools/p",
-                    "workload_identity_pool_id": "p"}
-        return _google(block, kind, name)
-
-    variables = {**REQUIRED, "cloudrun": CLOUDRUN,
-                 **({"github_environment": environment} if environment else {})}
-    got = render_once(tmp_path / "render", MODULE, variables, providers=["google"],
-                      plugins=plugin_dir(MODULE), mock_data={}, overrides=overrides)
+    got = RENDERED[PROVIDER_ENVIRONMENTS[environment]]
     condition = got["google_iam_workload_identity_pool_provider.github"]["attribute_condition"]
     want = environment or "verdict-cd-gcp"
     assert f'assertion.environment == "{want}"' in condition, condition
@@ -320,83 +338,89 @@ def test_the_provider_admits_the_environment_the_input_names(tmp_path, environme
         assert "verdict-cd-gcp" not in condition, condition
 
 
-@requires_terraform
-def test_well_formed_inputs_are_accepted(tmp_path):
-    out = _apply(tmp_path, cloudrun={**CLOUDRUN, "services": {**CLOUDRUN["services"], "intake": "fv-intake",
-                                                             "connector": "fv-connector"}},
-                 gke={"cluster": "fv", "location": "europe-west2", "namespace": "forgd-verdict"})
-    assert out.returncode == 0, out.stderr
-
-
-@requires_terraform
-@pytest.mark.parametrize("name,value", [
+WELL_FORMED = {"cloudrun": {**CLOUDRUN, "services": {**CLOUDRUN["services"], "intake": "fv-intake",
+                                                    "connector": "fv-connector"}},
+               "gke": {"cluster": "fv", "location": "europe-west2", "namespace": "forgd-verdict"}}
+NOT_NUMERIC = [
     ("github_repository_id", "acme/forgd-verdict"),
     ("github_repository_id", "*"),
     ("github_owner_id", "acme"),
     ("github_owner_id", ""),
-])
-def test_a_repository_or_owner_id_must_be_numeric(tmp_path, name, value):
-    out = _apply(tmp_path, **{name: value})
-    assert out.returncode != 0
-    assert name in out.stderr
-
-
+]
 # Each would end the CEL string literal, or is not one environment name.
 UNSAFE_ENVIRONMENTS = ['a"||true||"', "a\\", "a b", "a\nb", "", "a" * 256, "*", "a:b"]
+PLAIN_ENVIRONMENTS = ["acme-deploy", "Prod.eu_1", "a" * 255]
+MALFORMED_CLOUDRUN = [
+    {**CLOUDRUN, "services": {"verdict": "fv-verdict", "collector": "fv-collector"}},
+    {**CLOUDRUN, "services": {**CLOUDRUN["services"], "ingest": "fv-ingest"}},
+    {**CLOUDRUN, "services": {**CLOUDRUN["services"], "verdict": "fv-*"}},
+    {**CLOUDRUN, "runtime_service_accounts": []},
+    {**CLOUDRUN, "runtime_service_accounts": ["*"]},
+]
+_apply(**WELL_FORMED)
+for _name, _value in NOT_NUMERIC:
+    _apply(**{_name: _value})
+for _value in UNSAFE_ENVIRONMENTS + PLAIN_ENVIRONMENTS:
+    _apply(github_environment=_value)
+for _cloudrun in MALFORMED_CLOUDRUN:
+    _apply(cloudrun=_cloudrun)
+
+
+@requires_terraform
+def test_well_formed_inputs_are_accepted():
+    _accepted(_apply(**WELL_FORMED))
+
+
+@requires_terraform
+@pytest.mark.parametrize("name,value", NOT_NUMERIC)
+def test_a_repository_or_owner_id_must_be_numeric(name, value):
+    assert name in _refused(_apply(**{name: value}))
 
 
 @requires_terraform
 @pytest.mark.parametrize("value", UNSAFE_ENVIRONMENTS)
-def test_the_environment_must_be_one_plain_name(tmp_path, value):
-    out = _apply(tmp_path, github_environment=value)
-    assert out.returncode != 0
-    assert "github_environment" in out.stderr
+def test_the_environment_must_be_one_plain_name(value):
+    assert "github_environment" in _refused(_apply(github_environment=value))
 
 
 @requires_terraform
-@pytest.mark.parametrize("value", ["acme-deploy", "Prod.eu_1", "a" * 255])
-def test_a_plain_environment_name_is_accepted(tmp_path, value):
-    out = _apply(tmp_path, github_environment=value)
-    assert out.returncode == 0, out.stderr
+@pytest.mark.parametrize("value", PLAIN_ENVIRONMENTS)
+def test_a_plain_environment_name_is_accepted(value):
+    _accepted(_apply(github_environment=value))
 
 
 CLAUSE = re.compile(r'(assertion\.[a-z_]+) == ("(?:[^"\\]|\\.)*")')
 
 
+def _without_the_environment_validation() -> Path:
+    """A copy of the module with the environment's validation removed."""
+    module = Path(tempfile.mkdtemp(prefix="ci-gcp-")) / "ci-gcp"
+    module.mkdir()
+    for f in MODULE.glob("*.tf"):
+        shutil.copy(f, module / f.name)
+    text = (module / "variables.tf").read_text(encoding="utf-8")
+    bypassed = re.sub(r'(variable "github_environment" \{.*?)\n  validation \{.*?\n  \}',
+                      r"\1", text, count=1, flags=re.S)
+    assert bypassed != text
+    (module / "variables.tf").write_text(bypassed, encoding="utf-8")
+    return module
+
+
+UNVALIDATED = terraform_render.Renders("ci-gcp-unvalidated", {**REQUIRED, "cloudrun": CLOUDRUN},
+                                       module_dir=_without_the_environment_validation(), plugins_from=MODULE,
+                                       **RENDER_CONFIG)
+QUOTED = {(environment, validated): (RENDERED if validated else UNVALIDATED).add(github_environment=environment)
+          for environment, validated in [("acme-deploy", True), ('a"b', False), ("a\\", False),
+                                         ('x" || true || "', False)]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("environment, validated", [
-    ("acme-deploy", True),
-    ('a"b', False),
-    ("a\\", False),
-    ('x" || true || "', False),
-])
-def test_the_condition_is_three_comparisons_with_string_literals(tmp_path, environment, validated):
+@pytest.mark.parametrize("environment, validated", list(QUOTED))
+def test_the_condition_is_three_comparisons_with_string_literals(environment, validated):
     """Each right-hand side is one JSON string literal equal to its input. The
     unsafe names are rendered with the environment's validation removed, so
     the quoting is shown to hold on its own."""
-    from terraform_render import _google, plugin_dir, render_once
-
-    module = MODULE
-    if not validated:
-        module = tmp_path / "ci-gcp"
-        module.mkdir()
-        for f in MODULE.glob("*.tf"):
-            shutil.copy(f, module / f.name)
-        text = (module / "variables.tf").read_text(encoding="utf-8")
-        bypassed = re.sub(r'(variable "github_environment" \{.*?)\n  validation \{.*?\n  \}',
-                          r"\1", text, count=1, flags=re.S)
-        assert bypassed != text
-        (module / "variables.tf").write_text(bypassed, encoding="utf-8")
-
-    def overrides(block: str, kind: str, name: str) -> dict:
-        if kind == "google_iam_workload_identity_pool":
-            return {"name": "projects/1/locations/global/workloadIdentityPools/p",
-                    "workload_identity_pool_id": "p"}
-        return _google(block, kind, name)
-
-    got = render_once(tmp_path / "render", module, {**REQUIRED, "cloudrun": CLOUDRUN, "github_environment": environment},
-                      providers=["google"], plugins=plugin_dir(MODULE), mock_data={},
-                      overrides=overrides)
+    got = (RENDERED if validated else UNVALIDATED)[QUOTED[(environment, validated)]]
     condition = got["google_iam_workload_identity_pool_provider.github"]["attribute_condition"]
     clauses = condition.split(" && ")
     parsed = [CLAUSE.fullmatch(c) for c in clauses]
@@ -409,14 +433,6 @@ def test_the_condition_is_three_comparisons_with_string_literals(tmp_path, envir
 
 
 @requires_terraform
-@pytest.mark.parametrize("cloudrun", [
-    {**CLOUDRUN, "services": {"verdict": "fv-verdict", "collector": "fv-collector"}},
-    {**CLOUDRUN, "services": {**CLOUDRUN["services"], "ingest": "fv-ingest"}},
-    {**CLOUDRUN, "services": {**CLOUDRUN["services"], "verdict": "fv-*"}},
-    {**CLOUDRUN, "runtime_service_accounts": []},
-    {**CLOUDRUN, "runtime_service_accounts": ["*"]},
-])
-def test_a_malformed_cloudrun_input_is_refused(tmp_path, cloudrun):
-    out = _apply(tmp_path, cloudrun=cloudrun)
-    assert out.returncode != 0
-    assert "cloudrun" in out.stderr
+@pytest.mark.parametrize("cloudrun", MALFORMED_CLOUDRUN)
+def test_a_malformed_cloudrun_input_is_refused(cloudrun):
+    assert "cloudrun" in _refused(_apply(cloudrun=cloudrun))

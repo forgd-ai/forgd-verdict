@@ -25,7 +25,6 @@ from pathlib import Path
 import pytest
 import terraform_render
 from hcl_text import _blocks
-from terraform_render import off_versus_baseline
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "store-azure"
@@ -88,20 +87,25 @@ def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=120)
 
 
-def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
-    locals_ = _control_locals()
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        "locals {\n" + "".join(f"  {n} = {e}\n" for n, e in locals_.items()) + "}\n"
-        + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()),
-        encoding="utf-8")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    assert _run(["init", "-input=false"], tmp_path).returncode == 0
-    out = _run(["apply", "-auto-approve", "-input=false"], tmp_path)
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+EVALS = terraform_render.Evaluations("store-azure")
+_KEYS: dict[str, str] = {}
+
+
+def _register(exprs: dict[str, str], **variables) -> str:
+    """Registers in EVALS each expression's value, computed by terraform
+    against the module's variables.tf and its control locals, for
+    `_evaluate` to read."""
+    main = ("locals {\n" + "".join(f"  {n} = {e}\n" for n, e in _control_locals().items()) + "}\n"
+            + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()))
+    key = EVALS.add({"variables.tf": VARIABLES.read_text(encoding="utf-8"), "main.tf": main},
+                    **{**REQUIRED, **variables})
+    _KEYS[json.dumps([exprs, variables], sort_keys=True)] = key
+    return key
+
+
+def _evaluate(exprs: dict[str, str], **variables) -> dict:
+    """The values `_register(exprs, **variables)` registered."""
+    return EVALS[_KEYS[json.dumps([exprs, variables], sort_keys=True)]]
 
 
 def _parse(condition: str) -> dict[str, set[tuple[str, str]]]:
@@ -227,15 +231,22 @@ def test_each_custom_role_has_no_actions_and_no_exclusions():
         assert _attr(permissions[0], "not_data_actions") is None, name
 
 
+def _role_actions() -> dict[str, str]:
+    return {name: _attr([i for k, _, i in _blocks(role) if k == "permissions"][0], "data_actions")
+            for name, role in _of("azurerm_role_definition").items() if name != EVIDENCE_ROLE}
+
+
+_register(_role_actions())
+_register({"c": "local.control_write_condition"})
+_register({"c": "local.writer_write_condition"})
+
+
 @requires_terraform
-def test_each_custom_role_holds_exactly_the_blob_actions_the_store_uses(tmp_path):
+def test_each_custom_role_holds_exactly_the_blob_actions_the_store_uses():
     """No container action, no delete, no move, no user delegation key.
 
     Mutation: add any data action to a role, or take one away."""
-    roles = _of("azurerm_role_definition")
-    exprs = {name: _attr([i for k, _, i in _blocks(role) if k == "permissions"][0], "data_actions")
-             for name, role in roles.items() if name != EVIDENCE_ROLE}
-    got = _evaluate(tmp_path, exprs)
+    got = _evaluate(_role_actions())
     for name, actions in got.items():
         assert len(actions) == len(set(actions)), (name, actions)
         assert set(actions) == ROLE_DATA_ACTIONS[name], (name, actions)
@@ -293,9 +304,9 @@ def test_nothing_else_uses_the_custom_role():
 
 
 @requires_terraform
-def test_the_condition_gates_write_to_the_object_and_add_to_the_object_and_audit(tmp_path):
+def test_the_condition_gates_write_to_the_object_and_add_to_the_object_and_audit():
     """Mutation: let `write` reach the audit prefix, or drop a clause."""
-    got = _evaluate(tmp_path, {"c": "local.control_write_condition"})
+    got = _evaluate({"c": "local.control_write_condition"})
     assert _parse(got["c"]) == {
         WRITE: {("StringEquals", OVERRIDES)},
         ADD: {("StringEquals", OVERRIDES), ("StringStartsWith", AUDIT)},
@@ -303,8 +314,8 @@ def test_the_condition_gates_write_to_the_object_and_add_to_the_object_and_audit
 
 
 @requires_terraform
-def test_the_condition_admits_a_write_nowhere_else(tmp_path):
-    gated = _parse(_evaluate(tmp_path, {"c": "local.control_write_condition"})["c"])
+def test_the_condition_admits_a_write_nowhere_else():
+    gated = _parse(_evaluate({"c": "local.control_write_condition"})["c"])
     audit = f"{AUDIT}2026-09-28/x-request.json"
     assert _permits(gated, WRITE, OVERRIDES) and _permits(gated, ADD, OVERRIDES)
     assert _permits(gated, ADD, audit)
@@ -320,14 +331,23 @@ def test_the_condition_admits_a_write_nowhere_else(tmp_path):
 # --- refused -------------------------------------------------------------
 
 
-@requires_terraform
-@pytest.mark.parametrize("name,ok", [("mi-forgd-dashboard-control", True),
-                                     ("mi-forgd-dashboard", False), ("mi-forgd-verdict-app", False)])
-def test_a_control_identity_named_as_another_is_refused(tmp_path, name, ok):
+def _name_condition() -> str:
     assignment = _of("azurerm_role_assignment")["control_writes_overrides"]
     lifecycle = next(inner for k, _, inner in _blocks(assignment) if k == "lifecycle")
     [condition] = [_attr(p, "condition") for k, _, p in _blocks(lifecycle) if k == "precondition"]
-    got = _evaluate(tmp_path, {"p": condition}, control_identity_name=name)
+    return condition
+
+
+CONTROL_NAMES = [("mi-forgd-dashboard-control", True), ("mi-forgd-dashboard", False),
+                 ("mi-forgd-verdict-app", False)]
+for _name, _ in CONTROL_NAMES:
+    _register({"p": _name_condition()}, control_identity_name=_name)
+
+
+@requires_terraform
+@pytest.mark.parametrize("name,ok", CONTROL_NAMES)
+def test_a_control_identity_named_as_another_is_refused(name, ok):
+    got = _evaluate({"p": _name_condition()}, control_identity_name=name)
     assert got["p"] is ok
 
 
@@ -379,10 +399,10 @@ def test_the_writers_custom_assignment_carries_the_exclusion():
 
 
 @requires_terraform
-def test_the_writers_condition_excludes_every_mutation_of_the_overrides(tmp_path):
+def test_the_writers_condition_excludes_every_mutation_of_the_overrides():
     """Mutation: drop the condition, a gated action, or either path clause."""
     actions, paths = _parse_exclusion(
-        _evaluate(tmp_path, {"c": "local.writer_write_condition"})["c"])
+        _evaluate({"c": "local.writer_write_condition"})["c"])
     assert actions == WRITER_ACTIONS, actions
     assert paths == {("StringNotEquals", OVERRIDES), ("StringNotStartsWith", AUDIT)}, paths
     audit = f"{AUDIT}2026-09-28/20260928T140311Z-0123456789ab-request.json"
@@ -439,8 +459,8 @@ def _control_can(gated, operation: str, path: str) -> bool:
 
 
 @requires_terraform
-def test_the_control_identity_keeps_its_writes_to_the_overrides(tmp_path):
-    gated = _parse(_evaluate(tmp_path, {"c": "local.control_write_condition"})["c"])
+def test_the_control_identity_keeps_its_writes_to_the_overrides():
+    gated = _parse(_evaluate({"c": "local.control_write_condition"})["c"])
     audit = f"{AUDIT}2026-09-28/20260928T140311Z-0123456789ab-request.json"
     assert _control_can(gated, PUT_AUDIT, audit)
     assert _control_can(gated, WRITE_CONTROL_CREATE, OVERRIDES)
@@ -448,10 +468,10 @@ def test_the_control_identity_keeps_its_writes_to_the_overrides(tmp_path):
 
 
 @requires_terraform
-def test_the_control_identity_can_only_create_under_the_audit_prefix(tmp_path):
+def test_the_control_identity_can_only_create_under_the_audit_prefix():
     """Every operation that needs `write` is refused on an audit record, and
     one that `add/action` authorises can only make a new blob."""
-    gated = _parse(_evaluate(tmp_path, {"c": "local.control_write_condition"})["c"])
+    gated = _parse(_evaluate({"c": "local.control_write_condition"})["c"])
     audit = f"{AUDIT}2026-09-28/20260928T140311Z-0123456789ab-request.json"
     for operation, actions in OPERATIONS.items():
         allowed = _control_can(gated, operation, audit)
@@ -468,16 +488,16 @@ CONTRIBUTOR_DATA_ACTIONS = {
 
 
 @requires_terraform
-def test_the_writer_condition_gates_every_mutating_action_the_role_holds(tmp_path):
+def test_the_writer_condition_gates_every_mutating_action_the_role_holds():
     """Mutation: drop any gated action the built-in role holds."""
-    actions, _ = _parse_exclusion(_evaluate(tmp_path, {"c": "local.writer_write_condition"})["c"])
+    actions, _ = _parse_exclusion(_evaluate({"c": "local.writer_write_condition"})["c"])
     assert CONTRIBUTOR_DATA_ACTIONS - {READ} <= actions, CONTRIBUTOR_DATA_ACTIONS - actions
 
 
 @requires_terraform
-def test_the_writer_can_run_no_mutating_operation_on_the_overrides(tmp_path):
+def test_the_writer_can_run_no_mutating_operation_on_the_overrides():
     actions, paths = _parse_exclusion(
-        _evaluate(tmp_path, {"c": "local.writer_write_condition"})["c"])
+        _evaluate({"c": "local.writer_write_condition"})["c"])
     audit = f"{AUDIT}2026-09-28/20260928T140311Z-0123456789ab-request.json"
     for operation, needs in OPERATIONS.items():
         for path in (OVERRIDES, audit):
@@ -498,26 +518,54 @@ CONTAINER_RETENTION = [
 ]
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-azure", module_dir=terraform_render.baseline("store-azure"), twice=True)
+NEW = terraform_render.Renders("store-azure", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    return terraform_render.versus_baseline(OLD, NEW, _PAIRS[json.dumps([variables, current or {}], sort_keys=True)])
+
+
+OFF_VARIABLES = [
     AZURE,
     {**AZURE, "container_name": "evidence", "identity_name": "mi-w", "reader_identity_name": "mi-r",
      "tags": {"team": "sec"}},
-], ids=["defaults", "names-and-tags"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_assignment_renders_as_it_did_before_control(tmp_path, variables, current):
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+_register_baseline(AZURE, {"control_enabled": True})
+_register_baseline(AZURE, {"storage_account_delete_lock": True})
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "names-and-tags"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_assignment_renders_as_it_did_before_control(variables, current):
     """Every resource in the module, rendered in full with a mocked provider,
     equals the pinned baseline's rendering of the same variables, apart
     from CONTAINER_RETENTION, its two assignments under `count`: built-in
     roles, no condition, no custom role, no resource group lookup and no
     lock."""
-    assert off_versus_baseline(tmp_path, "store-azure", variables, current) == CONTAINER_RETENTION
+    assert off_versus_baseline(variables, current) == CONTAINER_RETENTION
 
 
 @requires_terraform
-def test_on_the_rendering_shows_the_writer_condition(tmp_path):
+def test_on_the_rendering_shows_the_writer_condition():
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-azure", AZURE, {"control_enabled": True})
+    found = off_versus_baseline(AZURE, {"control_enabled": True})
     assert any(d.startswith("azurerm_role_assignment.app_writes_findings")
                and "state/runtime-overrides.json" in d for d in found), found
     assert any(d.startswith("azurerm_role_assignment.app_writes_findings") and "Contributor" in d
@@ -537,10 +585,14 @@ def test_the_writer_lockout_output_is_control_enabled():
     assert _lockout_output() == "var.control_enabled"
 
 
+for _enabled in [False, True]:
+    _register({"lockout": _lockout_output()}, control_enabled=_enabled)
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_lockout_output_tracks_control_enabled(tmp_path, enabled):
-    assert _evaluate(tmp_path, {"lockout": _lockout_output()}, control_enabled=enabled) == {
+def test_the_writer_lockout_output_tracks_control_enabled(enabled):
+    assert _evaluate({"lockout": _lockout_output()}, control_enabled=enabled) == {
         "lockout": enabled}
 
 
@@ -638,18 +690,19 @@ def test_off_the_built_in_roles_are_assigned_and_there_is_no_lock(current):
 
 
 @requires_terraform
-def test_off_there_is_no_lock_even_when_it_is_left_on(tmp_path):
+def test_off_there_is_no_lock_even_when_it_is_left_on():
     """The off comparison against the baseline, with the lock variable set."""
-    assert off_versus_baseline(tmp_path, "store-azure", AZURE,
-                               {"storage_account_delete_lock": True}) == CONTAINER_RETENTION
+    assert off_versus_baseline(AZURE, {"storage_account_delete_lock": True}) == CONTAINER_RETENTION
 
 
 RG_ALWAYS = ('data "azurerm_resource_group" "findings" {\n  count = var.control_enabled ? 1 : 0',
              'data "azurerm_resource_group" "findings" {\n  count = 1')
 
 
-@requires_terraform
-@pytest.mark.parametrize("now,then,variables,also", [
+EDITED = terraform_render.EditedRenders("store-azure")
+EXCESS_IDS = ["reader-delete", "writer-container-delete", "writer-built-in", "built-in-left-on",
+              "lock-missing", "off-custom-role", "off-resource-group"]
+EXCESS = [
     ('description       = "Blob read only: no container action."\n'
      '  assignable_scopes = [data.azurerm_resource_group.findings[0].id]\n\n'
      '  permissions {\n    actions      = []\n    data_actions = [local.blob_read_action]',
@@ -674,11 +727,16 @@ RG_ALWAYS = ('data "azurerm_resource_group" "findings" {\n  count = var.control_
      'resource "azurerm_role_definition" "reader" {\n  count             = 1', AZURE,
      [RG_ALWAYS, ('var.control_enabled ? null : "Storage Blob Data Reader"', "null")]),
     (*RG_ALWAYS, AZURE, []),
-], ids=["reader-delete", "writer-container-delete", "writer-built-in", "built-in-left-on",
-        "lock-missing", "off-custom-role", "off-resource-group"])
+]
+EXCESS_KEYS = {id_: EDITED.add([(now, then), *also], **variables)
+               for id_, (now, then, variables, also) in zip(EXCESS_IDS, EXCESS, strict=True)}
+
+
+@requires_terraform
+@pytest.mark.parametrize("now,then,variables,also", EXCESS, ids=EXCESS_IDS)
 def test_the_checker_catches_excess_permissions_a_built_in_role_or_a_missing_lock(
-        tmp_path, now, then, variables, also):
-    rendered = terraform_render.render_edited(tmp_path, "store-azure", variables, [(now, then), *also])
+        request, now, then, variables, also):
+    rendered = EDITED[EXCESS_KEYS[request.node.callspec.id]]
     control = variables is ON
     assert azure_problems(rendered, lock=control, control=control)
 
@@ -806,14 +864,19 @@ def _az_output(name: str) -> str:
     return re.search(r"^\s*value\s*=\s*(.+?)\s*$", outputs[name], re.M).group(1)
 
 
+PRINCIPAL = "00000000-0000-0000-0000-00000000000a"
+WRITER_IDENTITIES = _az_output("overrides_writer_identities").replace(
+    "azurerm_user_assigned_identity.app.principal_id", f'"{PRINCIPAL}"')
+for _enabled in [False, True]:
+    _register({"ids": WRITER_IDENTITIES}, control_enabled=_enabled)
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_identities_are_the_writer_principal_only_with_control(tmp_path, enabled):
+def test_the_writer_identities_are_the_writer_principal_only_with_control(enabled):
     """Mutation: list the reader or control principal, or drop the gate."""
-    principal = "00000000-0000-0000-0000-00000000000a"
-    expr = _az_output("overrides_writer_identities").replace(
-        "azurerm_user_assigned_identity.app.principal_id", f'"{principal}"')
-    assert _evaluate(tmp_path, {"ids": expr}, control_enabled=enabled) == {
+    principal = PRINCIPAL
+    assert _evaluate({"ids": WRITER_IDENTITIES}, control_enabled=enabled) == {
         "ids": [principal] if enabled else []}
 
 

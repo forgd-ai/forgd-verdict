@@ -11,10 +11,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 from hcl_text import _attr, _blocks, _bracket, _walk
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -304,73 +304,93 @@ ECS = {
 }
 
 
-def _apply(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    """`terraform apply` of variables.tf alone, which runs the variables'
-    validations and needs no provider."""
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return subprocess.run([terraform, f"-chdir={tmp_path}", "apply", "-auto-approve", "-input=false", "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+EVALS = terraform_render.Evaluations("ci-aws")
+_KEYS: dict[str, str] = {}
 
 
-@requires_terraform
-def test_a_well_formed_ecs_input_is_accepted(tmp_path):
-    out = _apply(tmp_path, ecs=ECS)
-    assert out.returncode == 0, out.stderr
+def _apply(**variables) -> str:
+    """The key in EVALS of variables.tf alone, given REQUIRED and
+    `variables`: it runs the variables' validations and needs no provider.
+    Every case is first asked for at import, which registers it; asking
+    again gives the same key."""
+    case = {**REQUIRED, **variables}
+    seen = json.dumps(case, sort_keys=True)
+    if seen not in _KEYS:
+        _KEYS[seen] = EVALS.add({"variables.tf": _text(VARIABLES)}, **case)
+    return _KEYS[seen]
 
 
-@requires_terraform
-@pytest.mark.parametrize("field,value", [
+def _accepted(key: str) -> None:
+    assert EVALS.refused(key) is None, EVALS.refused(key)
+
+
+def _refused(key: str) -> str:
+    errors = EVALS.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return errors
+
+
+BAD_ECS = [
     ("service_arns", ["arn:aws:ecs:eu-west-2:123456789012:service/fv/*"]),
     ("task_role_arns", ["arn:aws:iam::123456789012:role/*"]),
     ("schedule_arn", "arn:aws:scheduler:eu-west-2:123456789012:schedule/default/*"),
     ("task_definition_arns", ["arn:aws:ecs:eu-west-2:123456789012:task-definition/*"]),
     ("task_definition_arns", ["arn:aws:ecs:eu-west-2:123456789012:task-definition/fv-verdict:3"]),
-])
-def test_a_wildcard_or_malformed_ecs_arn_is_refused(tmp_path, field, value):
-    out = _apply(tmp_path, ecs={**ECS, field: value})
-    assert out.returncode != 0
-    assert "ecs" in out.stderr
-
-
-@requires_terraform
-@pytest.mark.parametrize("arn", ["arn:aws:ecr:eu-west-2:123456789012:repository/*",
-                                 "arn:aws:ecr:eu-west-2:123456789012:repository/forgd-*"])
-def test_a_wildcard_repository_is_refused(tmp_path, arn):
-    out = _apply(tmp_path, ecr_repository_arn=arn)
-    assert out.returncode != 0
-    assert "ecr_repository_arn" in out.stderr
-
-
-@requires_terraform
-@pytest.mark.parametrize("env", ["*", "prod*", "a:b", 'a"||true||"', "a\\", "a b", "a\nb", "", "a" * 256])
-def test_the_environment_cannot_be_a_pattern(tmp_path, env):
-    out = _apply(tmp_path, github_environment=env)
-    assert out.returncode != 0
-    assert "github_environment" in out.stderr
-
-
-@requires_terraform
-@pytest.mark.parametrize("name,value", [
+]
+BAD_REPOSITORIES = ["arn:aws:ecr:eu-west-2:123456789012:repository/*",
+                    "arn:aws:ecr:eu-west-2:123456789012:repository/forgd-*"]
+BAD_ENVIRONMENTS = ["*", "prod*", "a:b", 'a"||true||"', "a\\", "a b", "a\nb", "", "a" * 256]
+BAD_NAMES = [
     ("github_org", "acme-"), ("github_org", "a" * 40), ("github_org", "ac--me"),
     ("github_repo", "."), ("github_repo", ".."), ("github_repo", "a" * 101),
     ("github_repo", "a/b"),
-])
-def test_the_owner_and_repository_must_be_github_names(tmp_path, name, value):
-    out = _apply(tmp_path, **{name: value})
-    assert out.returncode != 0
-    assert name in out.stderr
-
-
-@requires_terraform
-@pytest.mark.parametrize("name,value", [
+]
+GOOD_NAMES = [
     ("github_org", "a"), ("github_org", "acme-corp"), ("github_org", "a" * 39),
     ("github_repo", "forgd-verdict"), ("github_repo", ".github"), ("github_repo", "a" * 100),
     ("github_environment", "Prod.eu_1"),
-])
-def test_github_names_are_accepted(tmp_path, name, value):
-    out = _apply(tmp_path, **{name: value})
-    assert out.returncode == 0, out.stderr
+]
+_apply(ecs=ECS)
+for _field, _value in BAD_ECS:
+    _apply(ecs={**ECS, _field: _value})
+for _arn in BAD_REPOSITORIES:
+    _apply(ecr_repository_arn=_arn)
+for _env in BAD_ENVIRONMENTS:
+    _apply(github_environment=_env)
+for _name, _value in BAD_NAMES + GOOD_NAMES:
+    _apply(**{_name: _value})
+
+
+@requires_terraform
+def test_a_well_formed_ecs_input_is_accepted():
+    _accepted(_apply(ecs=ECS))
+
+
+@requires_terraform
+@pytest.mark.parametrize("field,value", BAD_ECS)
+def test_a_wildcard_or_malformed_ecs_arn_is_refused(field, value):
+    assert "ecs" in _refused(_apply(ecs={**ECS, field: value}))
+
+
+@requires_terraform
+@pytest.mark.parametrize("arn", BAD_REPOSITORIES)
+def test_a_wildcard_repository_is_refused(arn):
+    assert "ecr_repository_arn" in _refused(_apply(ecr_repository_arn=arn))
+
+
+@requires_terraform
+@pytest.mark.parametrize("env", BAD_ENVIRONMENTS)
+def test_the_environment_cannot_be_a_pattern(env):
+    assert "github_environment" in _refused(_apply(github_environment=env))
+
+
+@requires_terraform
+@pytest.mark.parametrize("name,value", BAD_NAMES)
+def test_the_owner_and_repository_must_be_github_names(name, value):
+    assert name in _refused(_apply(**{name: value}))
+
+
+@requires_terraform
+@pytest.mark.parametrize("name,value", GOOD_NAMES)
+def test_github_names_are_accepted(name, value):
+    _accepted(_apply(**{name: value}))

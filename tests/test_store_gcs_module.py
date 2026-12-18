@@ -17,12 +17,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 from hcl_text import _attr, _blocks, _walk
-from terraform_render import off_versus_baseline
 from test_store_conformance import _install_fake_gcs, den, rec
 
 from forgd_verdict.store import open_store
@@ -182,33 +181,49 @@ def _expected_exclusions(bucket: str, prefix: str) -> set[str]:
     return {f"{root}{OVERRIDES_OBJECT}", f"{root}{AUDIT_PREFIX}"}
 
 
-def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run([terraform, f"-chdir={cwd}", *args, "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+EVALS = terraform_render.Evaluations("store-gcs")
+_KEYS: dict[str, str] = {}
 
 
-def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
-    """Each expression's value, computed by terraform against the module's
-    variables.tf and the locals the expressions read. No provider is
-    involved; the bucket's name is taken from var.bucket_name."""
-    exprs = {n: e.replace("google_storage_bucket.findings.name", "var.bucket_name")
+def _register(exprs: dict[str, str], **variables) -> str:
+    """Registers in EVALS each expression's value, computed by terraform
+    against the module's variables.tf and the locals the expressions read,
+    for `_evaluate` to read. No provider is involved; the bucket's name is
+    taken from var.bucket_name."""
+    built = {n: e.replace("google_storage_bucket.findings.name", "var.bucket_name")
              for n, e in exprs.items()}
-    all_locals, needed, pending = _locals(), {}, list(exprs.values())
+    all_locals, needed, pending = _locals(), {}, list(built.values())
     while pending:
         for name in re.findall(r"\blocal\.(\w+)", pending.pop()):
             if name not in needed:
                 needed[name] = _no_resources(all_locals[name])
                 pending.append(needed[name])
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        "locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
-        + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()),
-        encoding="utf-8")
-    out = _apply(tmp_path, **variables)
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+    main = ("locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
+            + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in built.items()))
+    key = EVALS.add({"variables.tf": _text(VARIABLES), "main.tf": main}, **{**REQUIRED, **variables})
+    _KEYS[json.dumps([exprs, variables], sort_keys=True)] = key
+    return key
+
+
+def _evaluate(exprs: dict[str, str], **variables) -> dict:
+    """The values `_register(exprs, **variables)` registered."""
+    return EVALS[_KEYS[json.dumps([exprs, variables], sort_keys=True)]]
+
+
+def _register_apply(**variables) -> str:
+    """Registers in EVALS the module's variables.tf alone, given the
+    required variables and `variables`: it checks the variables'
+    validations and nothing else."""
+    key = EVALS.add({"variables.tf": _text(VARIABLES)}, **{**REQUIRED, **variables})
+    _KEYS[json.dumps(variables, sort_keys=True)] = key
+    return key
+
+
+def _refused(**variables) -> str:
+    """Terraform's errors for the variables `_register_apply` registered."""
+    errors = EVALS.refused(_KEYS[json.dumps(variables, sort_keys=True)])
+    assert errors is not None, f"terraform accepted {variables}"
+    return errors
 
 
 REQUIRED = {"project_id": "p", "bucket_name": "forgd-findings", "location": "EU"}
@@ -224,16 +239,6 @@ def _no_resources(expr: str) -> str:
     for account, email in EMAILS.items():
         expr = expr.replace(f"${{google_service_account.{account}.email}}", email)
     return expr
-
-
-def _apply(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    if not (tmp_path / "variables.tf").exists():
-        shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}),
-                                                    encoding="utf-8")
-    out = _run(["init", "-input=false"], tmp_path)
-    assert out.returncode == 0, out.stderr
-    return _run(["apply", "-auto-approve", "-input=false"], tmp_path)
 
 
 # --- the shape of the module ---------------------------------------------
@@ -344,11 +349,16 @@ def test_the_writers_and_readers_are_the_modules_account_and_the_extras():
             f'{{ for k, m in var.{account}_members : "extra-${{k}}" => m }}, )'), got
 
 
+EXTRAS = {"verdict": "serviceAccount:verdict@p.iam.gserviceaccount.com",
+          "ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"}
+_register({"w": WRITERS, "r": READERS}, writer_members=EXTRAS,
+          reader_members={"dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"})
+
+
 @requires_terraform
-def test_extras_become_members_under_their_own_keys(tmp_path):
-    extra = {"verdict": "serviceAccount:verdict@p.iam.gserviceaccount.com",
-             "ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"}
-    got = _evaluate(tmp_path, {"w": WRITERS, "r": READERS}, writer_members=extra,
+def test_extras_become_members_under_their_own_keys():
+    extra = EXTRAS
+    got = _evaluate({"w": WRITERS, "r": READERS}, writer_members=extra,
                     reader_members={"dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"})
     assert got["w"] == {"module": f"serviceAccount:{EMAILS['writer']}",
                         "extra-verdict": extra["verdict"], "extra-ingest": extra["ingest"]}, got
@@ -356,26 +366,35 @@ def test_extras_become_members_under_their_own_keys(tmp_path):
                         "extra-dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"}, got
 
 
+BOTH = {"intake": "serviceAccount:intake@p.iam.gserviceaccount.com",
+        "ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"}
+_register({"w": WRITERS}, writer_members=BOTH)
+_register({"w": WRITERS}, writer_members={"ingest": BOTH["ingest"]})
+
+
 @requires_terraform
-def test_removing_one_extra_leaves_the_others_keys_unchanged(tmp_path):
+def test_removing_one_extra_leaves_the_others_keys_unchanged():
     """Keyed by position, dropping intake would move ingest to a new key, and
     the replaced binding's destroy can remove the one just created for it."""
-    both = {"intake": "serviceAccount:intake@p.iam.gserviceaccount.com",
-            "ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"}
-    (tmp_path / "a").mkdir()
-    (tmp_path / "b").mkdir()
-    before = _evaluate(tmp_path / "a", {"w": WRITERS}, writer_members=both)["w"]
-    after = _evaluate(tmp_path / "b", {"w": WRITERS}, writer_members={"ingest": both["ingest"]})["w"]
+    both = BOTH
+    before = _evaluate({"w": WRITERS}, writer_members=both)["w"]
+    after = _evaluate({"w": WRITERS}, writer_members={"ingest": both["ingest"]})["w"]
     assert before["extra-ingest"] == after["extra-ingest"] == both["ingest"]
 
 
+EXTRA_VARIABLES = ["writer_members", "reader_members"]
+NOT_ONE_IDENTITY = ["allUsers", "allAuthenticatedUsers", "domain:example.com",
+                    "verdict@p.iam.gserviceaccount.com", "serviceAccount:"]
+for _variable in EXTRA_VARIABLES:
+    for _member in NOT_ONE_IDENTITY:
+        _register_apply(**{_variable: {"x": _member}})
+
+
 @requires_terraform
-@pytest.mark.parametrize("variable", ["writer_members", "reader_members"])
-@pytest.mark.parametrize("member", ["allUsers", "allAuthenticatedUsers", "domain:example.com",
-                                    "verdict@p.iam.gserviceaccount.com", "serviceAccount:"])
-def test_an_extra_member_that_is_not_one_identity_is_refused(tmp_path, variable, member):
-    out = _apply(tmp_path, **{variable: {"x": member}})
-    assert out.returncode != 0 and "Invalid value for variable" in out.stderr, out.stderr
+@pytest.mark.parametrize("variable", EXTRA_VARIABLES)
+@pytest.mark.parametrize("member", NOT_ONE_IDENTITY)
+def test_an_extra_member_that_is_not_one_identity_is_refused(variable, member):
+    assert "Invalid value for variable" in _refused(**{variable: {"x": member}})
 
 
 def test_an_extra_writers_delete_is_conditioned_exactly_like_the_writers():
@@ -392,12 +411,18 @@ def test_an_extra_writers_delete_is_conditioned_exactly_like_the_writers():
     assert len(conditions) == 1 and _attr(conditions[0], "expression") == WRITER_DELETE
 
 
+for _prefix in ["", "org/prod"]:
+    _register({"c": f"{{ for k, m in {WRITERS} : k => {WRITER_DELETE} }}"},
+              key_prefix=_prefix, control_enabled=True,
+              writer_members={"verdict": "serviceAccount:verdict@p.iam.gserviceaccount.com"})
+
+
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_every_writers_delete_condition_evaluates_to_the_same_names(tmp_path, prefix):
+def test_every_writers_delete_condition_evaluates_to_the_same_names(prefix):
     """Evaluated per member of the writers: the module's account and an extra
     get the same condition, with the same prefix."""
-    got = _evaluate(tmp_path, {"c": f"{{ for k, m in {WRITERS} : k => {WRITER_DELETE} }}"},
+    got = _evaluate({"c": f"{{ for k, m in {WRITERS} : k => {WRITER_DELETE} }}"},
                     key_prefix=prefix, control_enabled=True,
                     writer_members={"verdict": "serviceAccount:verdict@p.iam.gserviceaccount.com"})
     assert sorted(got["c"]) == ["extra-verdict", "module"], got
@@ -511,11 +536,16 @@ def test_the_writers_create_carries_its_condition_with_control_or_a_prefix():
     assert len(content) == 1 and _attr(content[0], "expression") == WRITER_CREATE
 
 
+for _prefix in ["", "org/prod"]:
+    _register({"c": WRITER_CREATE, "d": WRITER_DELETE, "data": DATA_CONDITION, "mutable": CONDITION},
+              key_prefix=_prefix)
+
+
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_off_the_writers_conditions_are_the_data_and_mutable_conditions(tmp_path, prefix):
+def test_off_the_writers_conditions_are_the_data_and_mutable_conditions(prefix):
     """Mutation: AND the exclusion on whatever control_enabled says."""
-    got = _evaluate(tmp_path, {"c": WRITER_CREATE, "d": WRITER_DELETE, "data": DATA_CONDITION,
+    got = _evaluate({"c": WRITER_CREATE, "d": WRITER_DELETE, "data": DATA_CONDITION,
                                "mutable": CONDITION}, key_prefix=prefix)
     assert (got["c"], got["d"]) == (got["data"], got["mutable"]), got
     assert "runtime-overrides" not in got["c"] + got["d"], got
@@ -532,20 +562,31 @@ def test_the_delete_permission_is_named_only_in_the_custom_role():
 # --- the condition itself ---------------------------------------------------
 
 
+PREFIXES = ["", "demo", "org/prod"]
+for _prefix in PREFIXES:
+    for _exprs in ({"c": CONDITION}, {"c": DATA_CONDITION, "s": "local.prefix_scoped"},
+                   {"c": CONTROL_CREATE, "d": CONTROL_DELETE}):
+        _register(_exprs, key_prefix=_prefix)
+    _register({"c": WRITER_CREATE, "d": WRITER_DELETE}, key_prefix=_prefix, control_enabled=True)
+    _register({"c": WRITER_CREATE, "d": WRITER_DELETE, "cc": CONTROL_CREATE, "cd": CONTROL_DELETE},
+              key_prefix=_prefix, control_enabled=True)
+_register({"c": DATA_CONDITION}, key_prefix="org/prod")
+
+
 @requires_terraform
-@pytest.mark.parametrize("prefix", ["", "demo", "org/prod"])
-def test_the_condition_is_exactly_the_state_prefix_and_the_two_markers(tmp_path, prefix):
-    cel = _evaluate(tmp_path, {"c": CONDITION}, key_prefix=prefix)["c"]
+@pytest.mark.parametrize("prefix", PREFIXES)
+def test_the_condition_is_exactly_the_state_prefix_and_the_two_markers(prefix):
+    cel = _evaluate({"c": CONDITION}, key_prefix=prefix)["c"]
     assert _clauses(cel) == _expected_clauses("forgd-findings", prefix), cel
 
 
 @requires_terraform
-def test_the_condition_covers_what_the_store_replaces_and_no_record(tmp_path, monkeypatch):
+def test_the_condition_covers_what_the_store_replaces_and_no_record(monkeypatch):
     """Matched against the object names GCSStore writes, not against a copy
     of them: every non-record upload must fall inside the condition and
     every record, and anything merely near a mutable name, outside it."""
     bucket, prefix = "forgd-findings", "org/prod"
-    clauses = _clauses(_evaluate(tmp_path, {"c": CONDITION}, key_prefix=prefix)["c"])
+    clauses = _clauses(_evaluate({"c": CONDITION}, key_prefix=prefix)["c"])
     gcs = _install_fake_gcs(monkeypatch)
     store = open_store(f"gs://{bucket}/{prefix}", instance="t")
     store.write_verdicts([rec(), rec(tenant_hash="o2")])
@@ -568,25 +609,31 @@ def test_the_condition_covers_what_the_store_replaces_and_no_record(tmp_path, mo
         assert not _matches(clauses, near, bucket), near
 
 
-@requires_terraform
-@pytest.mark.parametrize("prefix", ['a"b', "a\\b", "/demo", "demo/", "a//b", "a*b"])
-def test_a_prefix_that_could_change_the_condition_is_refused(tmp_path, prefix):
-    out = _apply(tmp_path, key_prefix=prefix)
-    assert out.returncode != 0 and "Invalid value for variable" in out.stderr, out.stderr
+BAD_PREFIXES = ['a"b', "a\\b", "/demo", "demo/", "a//b", "a*b"]
+BAD_NAMES = ['a"b-c', "a.b.c", "googlefindings", "my-google-bucket", "ab"]
+for _prefix in BAD_PREFIXES:
+    _register_apply(key_prefix=_prefix)
+for _name in BAD_NAMES:
+    _register_apply(bucket_name=_name)
 
 
 @requires_terraform
-@pytest.mark.parametrize("name", ['a"b-c', "a.b.c", "googlefindings", "my-google-bucket", "ab"])
-def test_a_bucket_name_that_could_change_the_condition_is_refused(tmp_path, name):
-    out = _apply(tmp_path, bucket_name=name)
-    assert out.returncode != 0 and "Invalid value for variable" in out.stderr, out.stderr
+@pytest.mark.parametrize("prefix", BAD_PREFIXES)
+def test_a_prefix_that_could_change_the_condition_is_refused(prefix):
+    assert "Invalid value for variable" in _refused(key_prefix=prefix)
+
+
+@requires_terraform
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_a_bucket_name_that_could_change_the_condition_is_refused(name):
+    assert "Invalid value for variable" in _refused(bucket_name=name)
 
 
 @requires_terraform
 @pytest.mark.parametrize("prefix,scoped", [("", False), ("demo", True), ("org/prod", True)])
 def test_the_data_condition_is_the_bucket_and_the_prefix_and_applies_only_with_one(
-        tmp_path, prefix, scoped):
-    got = _evaluate(tmp_path, {"c": DATA_CONDITION, "s": "local.prefix_scoped"},
+        prefix, scoped):
+    got = _evaluate({"c": DATA_CONDITION, "s": "local.prefix_scoped"},
                     key_prefix=prefix)
     assert got["s"] is scoped
     if scoped:
@@ -597,9 +644,9 @@ def test_the_data_condition_is_the_bucket_and_the_prefix_and_applies_only_with_o
 
 @requires_terraform
 def test_the_data_condition_admits_every_store_write_and_nothing_outside_the_prefix(
-        tmp_path, monkeypatch):
+        monkeypatch):
     bucket, prefix = "forgd-findings", "org/prod"
-    clauses = _clauses(_evaluate(tmp_path, {"c": DATA_CONDITION}, key_prefix=prefix)["c"])
+    clauses = _clauses(_evaluate({"c": DATA_CONDITION}, key_prefix=prefix)["c"])
     gcs = _install_fake_gcs(monkeypatch)
     store = open_store(f"gs://{bucket}/{prefix}", instance="t")
     store.write_verdicts([rec()])
@@ -658,9 +705,15 @@ def test_the_control_account_exists_only_when_enabled():
     assert _attr(accounts[("google_service_account", "control")], "count") == "var.control_enabled ? 1 : 0"
 
 
+_register({"c": CONTROLS, "r": READS, "old": READERS},
+          reader_members={"connector": "serviceAccount:connector@p.iam.gserviceaccount.com"})
+_register({"c": CONTROLS, "r": READS}, control_enabled=True,
+          control_members={"dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"})
+
+
 @requires_terraform
-def test_off_by_default_there_is_no_control_member_and_the_readers_are_unchanged(tmp_path):
-    got = _evaluate(tmp_path, {"c": CONTROLS, "r": READS, "old": READERS},
+def test_off_by_default_there_is_no_control_member_and_the_readers_are_unchanged():
+    got = _evaluate({"c": CONTROLS, "r": READS, "old": READERS},
                     reader_members={"connector": "serviceAccount:connector@p.iam.gserviceaccount.com"})
     assert got["c"] == {}, got
     assert got["r"] == got["old"] == {
@@ -669,9 +722,9 @@ def test_off_by_default_there_is_no_control_member_and_the_readers_are_unchanged
 
 
 @requires_terraform
-def test_control_members_are_the_account_and_the_extras_and_also_read(tmp_path):
+def test_control_members_are_the_account_and_the_extras_and_also_read():
     dashboard = "serviceAccount:dashboard@p.iam.gserviceaccount.com"
-    got = _evaluate(tmp_path, {"c": CONTROLS, "r": READS}, control_enabled=True,
+    got = _evaluate({"c": CONTROLS, "r": READS}, control_enabled=True,
                     control_members={"dashboard": dashboard})
     assert got["c"] == {"control": f"serviceAccount:{EMAILS['control[0]']}", "extra-dashboard": dashboard}, got
     assert got["r"] == {"module": f"serviceAccount:{EMAILS['reader']}", **got["c"]}, got
@@ -685,20 +738,20 @@ def _expected_control(bucket: str, prefix: str) -> tuple[set, set]:
 
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "demo", "org/prod"])
-def test_the_control_conditions_are_exactly_the_overrides_object_and_the_audit_prefix(tmp_path, prefix):
-    got = _evaluate(tmp_path, {"c": CONTROL_CREATE, "d": CONTROL_DELETE}, key_prefix=prefix)
+def test_the_control_conditions_are_exactly_the_overrides_object_and_the_audit_prefix(prefix):
+    got = _evaluate({"c": CONTROL_CREATE, "d": CONTROL_DELETE}, key_prefix=prefix)
     create, delete = _expected_control("forgd-findings", prefix)
     assert _clauses(got["c"]) == create, got["c"]
     assert _clauses(got["d"]) == delete, got["d"]
 
 
 @requires_terraform
-def test_the_control_writes_reach_nothing_else(tmp_path):
+def test_the_control_writes_reach_nothing_else():
     """Create reaches the overrides object and audit records only; delete
     reaches the overrides object only, so an audit record cannot be
     replaced."""
     bucket, prefix = "forgd-findings", "org/prod"
-    got = _evaluate(tmp_path, {"c": CONTROL_CREATE, "d": CONTROL_DELETE}, key_prefix=prefix)
+    got = _evaluate({"c": CONTROL_CREATE, "d": CONTROL_DELETE}, key_prefix=prefix)
     create, delete = _clauses(got["c"]), _clauses(got["d"])
     audit = f"{prefix}/{AUDIT_PREFIX}2026-09-28/20260928T140311Z-01J8-request.json"
     assert _matches(create, f"{prefix}/{OVERRIDES_OBJECT}", bucket)
@@ -715,8 +768,7 @@ def test_the_control_writes_reach_nothing_else(tmp_path):
         assert not _matches(delete, outside, bucket), outside
 
 
-@requires_terraform
-@pytest.mark.parametrize("case,ok", [
+CONTROL_MEMBER_CASES = [
     ({"control_members": {"dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"}}, True),
     ({"control_members": {"dashboard": "serviceAccount:dashboard@p.iam.gserviceaccount.com"},
       "reader_members": {"dashboard": "serviceAccount:other@p.iam.gserviceaccount.com"}}, False),
@@ -726,20 +778,31 @@ def test_the_control_writes_reach_nothing_else(tmp_path):
       "writer_members": {"verdict": "serviceAccount:verdict@p.iam.gserviceaccount.com"}}, False),
     ({"control_members": {"x": f"serviceAccount:{EMAILS['reader']}"}}, False),
     ({"control_members": {"x": f"serviceAccount:{EMAILS['writer']}"}}, False),
-])
-def test_a_control_member_that_is_a_reader_or_writer_is_refused(tmp_path, case, ok):
-    """Evaluated from the precondition expressions in main.tf."""
-    conditions = _preconditions("control_create")
-    assert len(conditions) == 2, conditions
-    got = _evaluate(tmp_path, {f"p{i}": c for i, c in enumerate(conditions)}, control_enabled=True, **case)
-    assert all(got.values()) is ok, (case, got)
+]
+for _case, _ in CONTROL_MEMBER_CASES:
+    _register({f"p{i}": c for i, c in enumerate(_preconditions("control_create"))},
+              control_enabled=True, **_case)
 
 
 @requires_terraform
-@pytest.mark.parametrize("member", ["allUsers", "domain:example.com", "dashboard@p.iam.gserviceaccount.com"])
-def test_a_control_member_that_is_not_one_identity_is_refused(tmp_path, member):
-    out = _apply(tmp_path, control_members={"x": member})
-    assert out.returncode != 0 and "Invalid value for variable" in out.stderr, out.stderr
+@pytest.mark.parametrize("case,ok", CONTROL_MEMBER_CASES)
+def test_a_control_member_that_is_a_reader_or_writer_is_refused(case, ok):
+    """Evaluated from the precondition expressions in main.tf."""
+    conditions = _preconditions("control_create")
+    assert len(conditions) == 2, conditions
+    got = _evaluate({f"p{i}": c for i, c in enumerate(conditions)}, control_enabled=True, **case)
+    assert all(got.values()) is ok, (case, got)
+
+
+CONTROL_NOT_ONE_IDENTITY = ["allUsers", "domain:example.com", "dashboard@p.iam.gserviceaccount.com"]
+for _member in CONTROL_NOT_ONE_IDENTITY:
+    _register_apply(control_members={"x": _member})
+
+
+@requires_terraform
+@pytest.mark.parametrize("member", CONTROL_NOT_ONE_IDENTITY)
+def test_a_control_member_that_is_not_one_identity_is_refused(member):
+    assert "Invalid value for variable" in _refused(control_members={"x": member})
 
 
 def test_the_control_outputs_are_null_unless_enabled():
@@ -753,14 +816,18 @@ def test_the_control_outputs_are_null_unless_enabled():
 # --- outputs ---------------------------------------------------------------
 
 
+STORE_URL = re.search(r"^  value\s*=\s*(.+)$", dict(
+    (labels[0], inner) for k, labels, inner in _blocks(_text(OUTPUTS)) if k == "output"
+)["store_url"], re.M).group(1)
+for _prefix in ["", "demo"]:
+    _register({"u": STORE_URL}, key_prefix=_prefix)
+
+
 @requires_terraform
 @pytest.mark.parametrize("prefix,url", [("", "gs://forgd-findings"),
                                         ("demo", "gs://forgd-findings/demo")])
-def test_the_store_url_is_what_open_store_dispatches_on(tmp_path, monkeypatch, prefix, url):
-    expr = re.search(r"^  value\s*=\s*(.+)$", dict(
-        (labels[0], inner) for k, labels, inner in _blocks(_text(OUTPUTS)) if k == "output"
-    )["store_url"], re.M).group(1)
-    got = _evaluate(tmp_path, {"u": expr}, key_prefix=prefix)["u"]
+def test_the_store_url_is_what_open_store_dispatches_on(monkeypatch, prefix, url):
+    got = _evaluate({"u": STORE_URL}, key_prefix=prefix)["u"]
     assert got == url
     _install_fake_gcs(monkeypatch)
     store = open_store(got, instance="t")
@@ -781,8 +848,8 @@ def test_both_emails_are_output():
 
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "demo", "org/prod"])
-def test_the_writers_conditions_exclude_the_overrides_object_and_the_audit_prefix(tmp_path, prefix):
-    got = _evaluate(tmp_path, {"c": WRITER_CREATE, "d": WRITER_DELETE}, key_prefix=prefix,
+def test_the_writers_conditions_exclude_the_overrides_object_and_the_audit_prefix(prefix):
+    got = _evaluate({"c": WRITER_CREATE, "d": WRITER_DELETE}, key_prefix=prefix,
                     control_enabled=True)
     bucket = "projects/_/buckets/forgd-findings"
     for cel in got.values():
@@ -796,12 +863,12 @@ def test_the_writers_conditions_exclude_the_overrides_object_and_the_audit_prefi
 
 @requires_terraform
 @pytest.mark.parametrize("prefix", ["", "org/prod"])
-def test_the_writers_reach_every_store_write_but_the_overrides(tmp_path, monkeypatch, prefix):
+def test_the_writers_reach_every_store_write_but_the_overrides(monkeypatch, prefix):
     """Against the names GCSStore writes. Mutation: drop the exclusion from
     either writer condition."""
     bucket = "forgd-findings"
-    got = _evaluate(tmp_path, {"c": WRITER_CREATE, "d": WRITER_DELETE,
-                               "cc": CONTROL_CREATE, "cd": CONTROL_DELETE}, key_prefix=prefix,
+    got = _evaluate({"c": WRITER_CREATE, "d": WRITER_DELETE,
+                     "cc": CONTROL_CREATE, "cd": CONTROL_DELETE}, key_prefix=prefix,
                     control_enabled=True)
     gcs = _install_fake_gcs(monkeypatch)
     store = open_store(f"gs://{bucket}/{prefix}" if prefix else f"gs://{bucket}", instance="t")
@@ -834,47 +901,80 @@ def test_the_writers_reach_every_store_write_but_the_overrides(tmp_path, monkeyp
 # --- off is the plan from before control existed -------------------------------
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-gcs", module_dir=terraform_render.baseline("store-gcs"), twice=True)
+NEW = terraform_render.Renders("store-gcs", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    return terraform_render.versus_baseline(OLD, NEW, _PAIRS[json.dumps([variables, current or {}], sort_keys=True)])
+
+
+OFF_VARIABLES = [
     REQUIRED,
     {**REQUIRED, "key_prefix": "forgd",
      "kms_key_name": "projects/p/locations/eu/keyRings/r/cryptoKeys/k"},
     {**REQUIRED, "writer_members": {"ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"},
      "reader_members": {"dash": "serviceAccount:dash@p.iam.gserviceaccount.com"}},
-], ids=["defaults", "prefix-and-kms", "extra-members"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_binding_renders_as_it_did_before_control(tmp_path, variables, current):
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+ON_PREFIXES = ["", "forgd"]
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+for _prefix in ON_PREFIXES:
+    _register_baseline({**REQUIRED, "key_prefix": _prefix}, {"control_enabled": True})
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "prefix-and-kms", "extra-members"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_binding_renders_as_it_did_before_control(variables, current):
     """Every resource and data source in the module, rendered in full with a
     mocked provider, equals the pinned baseline's rendering of the same
     variables: the same for_each keys, and each binding's role, member and
     condition, title included, unchanged, so none is replaced."""
-    assert off_versus_baseline(tmp_path, "store-gcs", variables, current) == []
+    assert off_versus_baseline(variables, current) == []
 
 
 @requires_terraform
-@pytest.mark.parametrize("prefix", ["", "forgd"])
-def test_on_the_rendering_shows_the_writer_exclusion(tmp_path, prefix):
+@pytest.mark.parametrize("prefix", ON_PREFIXES)
+def test_on_the_rendering_shows_the_writer_exclusion(prefix):
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-gcs", {**REQUIRED, "key_prefix": prefix},
-                                {"control_enabled": True})
+    found = off_versus_baseline({**REQUIRED, "key_prefix": prefix}, {"control_enabled": True})
     for binding in ("writer_create", "writer_mutable_delete"):
         assert any(d.startswith(f"google_storage_bucket_iam_member.{binding}.module.condition")
                    and OVERRIDES_OBJECT in d for d in found), (binding, found)
 
 
-@requires_terraform
-@pytest.mark.parametrize("case,ok", [
+CONTROL_ENABLED_CASES = [
     ({}, True),
     ({"control_members": {"dash": "serviceAccount:dash@p.iam.gserviceaccount.com"}}, False),
     ({"control_members": {"dash": "serviceAccount:dash@p.iam.gserviceaccount.com"},
       "control_enabled": True}, True),
-])
-def test_control_members_without_control_enabled_are_refused(tmp_path, case, ok):
+]
+for _case, _ in CONTROL_ENABLED_CASES:
+    _register({"p": _preconditions("reader_read")[0]}, **_case)
+
+
+@requires_terraform
+@pytest.mark.parametrize("case,ok", CONTROL_ENABLED_CASES)
+def test_control_members_without_control_enabled_are_refused(case, ok):
     """Off, a control member would get no binding at all, so it is refused
     rather than dropped."""
     conditions = _preconditions("reader_read")
     assert len(conditions) == 1, conditions
-    assert _evaluate(tmp_path, {"p": conditions[0]}, **case)["p"] is ok, case
+    assert _evaluate({"p": conditions[0]}, **case)["p"] is ok, case
 
 
 # --- overrides_writer_lockout --------------------------------------------
@@ -890,10 +990,14 @@ def test_the_writer_lockout_output_is_control_enabled():
     assert _lockout_output() == "var.control_enabled"
 
 
+for _enabled in [False, True]:
+    _register({"lockout": _lockout_output()}, control_enabled=_enabled)
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_lockout_output_tracks_control_enabled(tmp_path, enabled):
-    assert _evaluate(tmp_path, {"lockout": _lockout_output()}, control_enabled=enabled) == {
+def test_the_writer_lockout_output_tracks_control_enabled(enabled):
+    assert _evaluate({"lockout": _lockout_output()}, control_enabled=enabled) == {
         "lockout": enabled}
 
 
@@ -905,14 +1009,19 @@ def _gcs_output(name: str) -> str:
     return re.search(r"^\s*value\s*=\s*(.+?)\s*$", outputs[name], re.M).group(1)
 
 
+for _enabled in [False, True]:
+    _register({"ids": _gcs_output("overrides_writer_identities")}, control_enabled=_enabled,
+              writer_members={"ingest": "serviceAccount:forgd-ingest@p.iam.gserviceaccount.com"})
+
+
 @requires_terraform
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_writer_identities_are_every_writer_member_only_with_control(tmp_path, enabled):
+def test_the_writer_identities_are_every_writer_member_only_with_control(enabled):
     """What app-cloudrun and the chart pass the dashboard's verifier: the
     module's writer and each of writer_members. Mutation: leave out
     writer_members, or drop the gate."""
     extra = "serviceAccount:forgd-ingest@p.iam.gserviceaccount.com"
-    got = _evaluate(tmp_path, {"ids": _gcs_output("overrides_writer_identities")},
+    got = _evaluate({"ids": _gcs_output("overrides_writer_identities")},
                     control_enabled=enabled, writer_members={"ingest": extra})
     assert sorted(got["ids"]) == (sorted([f"serviceAccount:{EMAILS['writer']}", extra])
                                   if enabled else [])
