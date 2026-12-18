@@ -8,8 +8,12 @@ from __future__ import annotations
 import json
 
 import pytest
-import terraform_render
+import test_app_aca_admins as aca
+import test_app_cloudrun as cloudrun
+import test_app_ecs as ecs
+from terraform_render import Renders
 from test_app_aca import requires_terraform
+from test_app_aca_intake import _intake
 from test_helm_chart import env_of, helm, pod_specs, render
 
 requires_helm = pytest.mark.skipif(helm is None, reason="helm is not installed")
@@ -35,39 +39,50 @@ def test_the_chart_gives_the_intake_no_metrics_token_when_there_is_none():
     assert "FORGD_METRICS_TOKEN" not in env_of(specs["verdict"])
 
 
+# Every rendering a test below reads: one `terraform test` per module.
+ECS = Renders("app-ecs", ecs.REQUIRED)
+CLOUDRUN = Renders("app-cloudrun", cloudrun.REQUIRED)
+ACA = Renders("app-aca", aca.RENDER)
+
+ECS_INTAKE = ECS.add(**ecs.INTAKE, metrics_token_secret_arn=ecs.ARN + "metrics-AbCdEf",
+                     intake_fleet_token_secret_arn=ecs.ARN + "fleet-AbCdEf")
+
+
 @requires_terraform
-def test_ecs_gives_the_intake_the_metrics_token_secret(tmp_path):
-    from test_app_ecs import ARN, _intake_secrets
-    secrets = _intake_secrets(tmp_path, metrics_token_secret_arn=ARN + "metrics-AbCdEf",
-                              intake_fleet_token_secret_arn=ARN + "fleet-AbCdEf")
+def test_ecs_gives_the_intake_the_metrics_token_secret():
+    ARN = ecs.ARN
+    secrets = ecs._task_secrets(ECS[ECS_INTAKE], "intake")
     assert secrets["FORGD_METRICS_TOKEN"] == ARN + "metrics-AbCdEf"
 
 
+CLOUDRUN_INTAKE = CLOUDRUN.add(enable_intake=True, metrics_token_secret_id=cloudrun.SECRET + "metrics",
+                               intake_fleet_token_secret_id=cloudrun.SECRET + "fleet")
+
+
 @requires_terraform
-def test_cloudrun_gives_the_intake_the_metrics_token_secret(tmp_path):
-    from test_app_cloudrun import SECRET, _intake_env
-    env = _intake_env(tmp_path, metrics_token_secret_id=SECRET + "metrics",
-                      intake_fleet_token_secret_id=SECRET + "fleet")
+def test_cloudrun_gives_the_intake_the_metrics_token_secret():
+    SECRET = cloudrun.SECRET
+    env = cloudrun._intake_env(CLOUDRUN[CLOUDRUN_INTAKE])
     [ref] = env["FORGD_METRICS_TOKEN"]["value_source"][0]["secret_key_ref"]
     assert ref["secret"] == SECRET + "metrics"
 
 
+ACA_TOKEN = ACA.add(enable_intake=True, intake_fleet_token="f" * 32, metrics_token="m" * 32)
+
+
 @requires_terraform
-def test_aca_gives_the_intake_the_metrics_token(tmp_path):
-    from test_app_aca_admins import RENDER
-    from test_app_aca_intake import _intake
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {
-        **RENDER, "enable_intake": True, "intake_fleet_token": "f" * 32, "metrics_token": "m" * 32})
+def test_aca_gives_the_intake_the_metrics_token():
+    rendered = ACA[ACA_TOKEN]
     _, env, secrets = _intake(rendered)
     assert secrets[env["FORGD_METRICS_TOKEN"]["secret_name"]] == "m" * 32
 
 
+ACA_NO_TOKEN = ACA.add(enable_intake=True, intake_fleet_token="f" * 32, metrics_token="")
+
+
 @requires_terraform
-def test_aca_gives_the_intake_no_metrics_token_when_there_is_none(tmp_path):
-    from test_app_aca_admins import RENDER
-    from test_app_aca_intake import _intake
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {
-        **RENDER, "enable_intake": True, "intake_fleet_token": "f" * 32, "metrics_token": ""})
+def test_aca_gives_the_intake_no_metrics_token_when_there_is_none():
+    rendered = ACA[ACA_NO_TOKEN]
     _, env, _ = _intake(rendered)
     assert "FORGD_METRICS_TOKEN" not in env
 
@@ -96,12 +111,14 @@ def test_every_aca_role_that_serves_stats_holds_the_metrics_token():
     assert {r for r in NO_STATS if "FORGD_METRICS_TOKEN" in env[r]} == set()
 
 
+ECS_EVERY_ROLE = ECS.add(**ecs.INTAKE, **ecs.ON, metrics_token_secret_arn=ecs.ARN + "metrics-AbCdEf",
+                         intake_fleet_token_secret_arn=ecs.ARN + "fleet-AbCdEf")
+
+
 @requires_terraform
-def test_every_ecs_role_that_serves_stats_holds_the_metrics_token(tmp_path):
-    from test_app_ecs import ARN, INTAKE, ON, REQUIRED, _task_secrets
-    rendered = terraform_render.render_module(tmp_path, "app-ecs", {
-        **REQUIRED, **INTAKE, **ON, "metrics_token_secret_arn": ARN + "metrics-AbCdEf",
-        "intake_fleet_token_secret_arn": ARN + "fleet-AbCdEf"})
+def test_every_ecs_role_that_serves_stats_holds_the_metrics_token():
+    ARN, _task_secrets = ecs.ARN, ecs._task_secrets
+    rendered = ECS[ECS_EVERY_ROLE]
     for role in SERVES_STATS:
         assert _task_secrets(rendered, role)["FORGD_METRICS_TOKEN"] == ARN + "metrics-AbCdEf", role
     [dashboard] = [rendered["aws_ecs_task_definition.dashboard"]] \
@@ -110,12 +127,15 @@ def test_every_ecs_role_that_serves_stats_holds_the_metrics_token(tmp_path):
     assert "FORGD_METRICS_TOKEN" not in names
 
 
+CLOUDRUN_EVERY_ROLE = CLOUDRUN.add(**cloudrun.ON, enable_intake=True,
+                                   metrics_token_secret_id=cloudrun.SECRET + "metrics",
+                                   intake_fleet_token_secret_id=cloudrun.SECRET + "fleet")
+
+
 @requires_terraform
-def test_every_cloudrun_role_that_serves_stats_holds_the_metrics_token(tmp_path):
-    from test_app_cloudrun import ON, REQUIRED, SECRET, _secret_env
-    rendered = terraform_render.render_module(tmp_path, "app-cloudrun", {
-        **REQUIRED, **ON, "enable_intake": True, "metrics_token_secret_id": SECRET + "metrics",
-        "intake_fleet_token_secret_id": SECRET + "fleet"})
+def test_every_cloudrun_role_that_serves_stats_holds_the_metrics_token():
+    SECRET, _secret_env = cloudrun.SECRET, cloudrun._secret_env
+    rendered = CLOUDRUN[CLOUDRUN_EVERY_ROLE]
     for role in SERVES_STATS:
         env = _secret_env(rendered, f"google_cloud_run_v2_service.{role}")
         assert env["FORGD_METRICS_TOKEN"] == SECRET + "metrics", role

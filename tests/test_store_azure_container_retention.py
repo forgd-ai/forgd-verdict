@@ -19,9 +19,12 @@ STORE = tr.TERRAFORM / "modules" / "store-azure"
 AZURE = {"resource_group_name": "rg", "location": "westeurope", "storage_account_name": "forgdfindings"}
 
 
-def _blob_properties(tmp_path, **variables) -> dict:
-    rendered = tr.render_module(tmp_path, "store-azure", {**AZURE, **variables})
-    [properties] = rendered["azurerm_storage_account.findings"]["blob_properties"]
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = tr.Renders("store-azure", AZURE)
+
+
+def _blob_properties(key: str) -> dict:
+    [properties] = RENDERED[key]["azurerm_storage_account.findings"]["blob_properties"]
     return properties
 
 
@@ -31,30 +34,35 @@ def _default_days() -> int:
     return int(re.search(r"^\s*default\s*=\s*(\d+)\s*$", block.group(1), re.M).group(1))
 
 
+DEFAULT = RENDERED.add()
+
+
 @requires_terraform
-def test_module_defaults_keep_deleted_containers_recoverable(tmp_path):
-    policy = _blob_properties(tmp_path)["container_delete_retention_policy"]
+def test_module_defaults_keep_deleted_containers_recoverable():
+    policy = _blob_properties(DEFAULT)["container_delete_retention_policy"]
     assert policy, "a deleted container is gone for good"
     assert policy == [{"days": _default_days()}] and policy[0]["days"] >= 1
 
 
+DAYS = {days: RENDERED.add(container_delete_retention_days=days) for days in (0, None, 90, -1, 1.5, 366)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("off", [0, None], ids=["zero", "null"])
-def test_zero_or_null_omits_the_policy(tmp_path, off):
-    assert _blob_properties(tmp_path, container_delete_retention_days=off)["container_delete_retention_policy"] == []
+def test_zero_or_null_omits_the_policy(off):
+    assert _blob_properties(DAYS[off])["container_delete_retention_policy"] == []
 
 
 @requires_terraform
-def test_the_days_are_passed_through(tmp_path):
-    assert _blob_properties(tmp_path, container_delete_retention_days=90)["container_delete_retention_policy"] == [
-        {"days": 90}]
+def test_the_days_are_passed_through():
+    assert _blob_properties(DAYS[90])["container_delete_retention_policy"] == [{"days": 90}]
 
 
 @requires_terraform
 @pytest.mark.parametrize("days", [-1, 1.5, 366], ids=["negative", "fraction", "over-365"])
-def test_days_outside_what_azure_accepts_are_refused(tmp_path, days):
-    with pytest.raises(AssertionError, match="A whole number of days from 1 to 365"):
-        _blob_properties(tmp_path, container_delete_retention_days=days)
+def test_days_outside_what_azure_accepts_are_refused(days):
+    with pytest.raises(tr.Refused, match="A whole number of days from 1 to 365"):
+        _blob_properties(DAYS[days])
 
 
 @pytest.mark.parametrize("path", [tr.TERRAFORM / "README.md", STORE / "variables.tf"], ids=["README", "variables"])

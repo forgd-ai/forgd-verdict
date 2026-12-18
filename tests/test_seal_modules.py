@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from terraform_render import RG, plugin_dir, render_once
+from terraform_render import RG, Renders
 
 from forgd_verdict import sealing
 
@@ -91,10 +91,8 @@ VARIABLES = {
 }
 
 
-def _render(tmp_path: Path, name: str, **over) -> dict:
-    module = MODULES / name
-    return render_once(tmp_path / name, module, {**VARIABLES[name], **over},
-                       plugins=plugin_dir(module), **HARNESS[name])
+# Every rendering a test below reads: one `terraform test` per module.
+SEALS = {name: Renders(name, VARIABLES[name], module_dir=MODULES / name, **HARNESS[name]) for name in HARNESS}
 
 
 def _source(name: str) -> str:
@@ -145,9 +143,12 @@ def test_no_module_grants_anything_but_what_these_tests_read(name, allowed):
 # -- Azure -----------------------------------------------------------------------
 
 
+AZURE = SEALS["seal-azure"].add()
+
+
 @requires_terraform
-def test_azure_decrypt_goes_to_the_operators_alone(tmp_path):
-    r = _render(tmp_path, "seal-azure")
+def test_azure_decrypt_goes_to_the_operators_alone():
+    r = SEALS["seal-azure"][AZURE]
     policies = [r["azurerm_key_vault_access_policy.deployer"],
                 *r["azurerm_key_vault_access_policy.decrypt"].values()]
     by_object = {p["object_id"]: set(p["key_permissions"]) for p in policies}
@@ -165,13 +166,15 @@ def test_azure_decrypt_goes_to_the_operators_alone(tmp_path):
 
 
 @requires_terraform
-@pytest.mark.parametrize("over, message", [
-    ({"decrypt_principal_ids": [OPERATORS, AZURE_SERVICES[1]]}, "service_principal_ids"),
-    ({"deployer_object_id": AZURE_SERVICES[0]}, "deployer is a forgd-verdict service"),
+@pytest.mark.parametrize("key, message", [
+    pytest.param(SEALS["seal-azure"].add(decrypt_principal_ids=[OPERATORS, AZURE_SERVICES[1]]),
+                 "service_principal_ids", id="operator-is-a-service"),
+    pytest.param(SEALS["seal-azure"].add(deployer_object_id=AZURE_SERVICES[0]),
+                 "deployer is a forgd-verdict service", id="deployer-is-a-service"),
 ])
-def test_azure_refuses_a_service_that_could_decrypt(tmp_path, over, message):
+def test_azure_refuses_a_service_that_could_decrypt(key, message):
     with pytest.raises(AssertionError, match=message):
-        _render(tmp_path, "seal-azure", **over)
+        SEALS["seal-azure"][key]
 
 
 # -- AWS -------------------------------------------------------------------------
@@ -181,9 +184,12 @@ def _statements(r: dict) -> dict:
     return {s["Sid"]: s for s in json.loads(r["aws_kms_key.seal"]["policy"])["Statement"]}
 
 
+AWS = SEALS["seal-aws"].add()
+
+
 @requires_terraform
-def test_aws_decrypt_goes_to_the_operators_alone(tmp_path):
-    r = _render(tmp_path, "seal-aws")
+def test_aws_decrypt_goes_to_the_operators_alone():
+    r = SEALS["seal-aws"][AWS]
     statements = _statements(r)
     assert set(statements) == {"AccountAdministersTheKeyAndCannotUseIt",
                                "OperatorsDecryptSealedValues", "ServicesNeverDecrypt"}
@@ -201,18 +207,24 @@ def test_aws_decrypt_goes_to_the_operators_alone(tmp_path):
     assert (key["key_usage"], key["customer_master_key_spec"]) == ("ENCRYPT_DECRYPT", "RSA_3072")
 
 
+AWS_SERVICE_DECRYPTS = SEALS["seal-aws"].add(decrypt_principal_arns=[*AWS_OPERATORS, AWS_SERVICES[0]])
+
+
 @requires_terraform
-def test_aws_refuses_a_service_that_could_decrypt(tmp_path):
+def test_aws_refuses_a_service_that_could_decrypt():
     with pytest.raises(AssertionError, match="service_principal_arns"):
-        _render(tmp_path, "seal-aws", decrypt_principal_arns=[*AWS_OPERATORS, AWS_SERVICES[0]])
+        SEALS["seal-aws"][AWS_SERVICE_DECRYPTS]
 
 
 # -- Google Cloud ----------------------------------------------------------------
 
 
+GCP = SEALS["seal-gcp"].add()
+
+
 @requires_terraform
-def test_gcp_decrypt_goes_to_the_operators_alone(tmp_path):
-    r = _render(tmp_path, "seal-gcp")
+def test_gcp_decrypt_goes_to_the_operators_alone():
+    r = SEALS["seal-gcp"][GCP]
     grants = list(r["google_kms_crypto_key_iam_member.decrypt"].values())
     assert [(g["member"], g["role"], g["crypto_key_id"]) for g in grants] == [
         (GCP_OPERATORS[0], "roles/cloudkms.cryptoKeyDecrypter", GCP_KEY)]
@@ -222,10 +234,13 @@ def test_gcp_decrypt_goes_to_the_operators_alone(tmp_path):
     assert key["deletion_policy"] == "PREVENT"
 
 
+GCP_SERVICE_DECRYPTS = SEALS["seal-gcp"].add(decrypt_members=[*GCP_OPERATORS, GCP_SERVICES[2]])
+
+
 @requires_terraform
-def test_gcp_refuses_a_service_that_could_decrypt(tmp_path):
+def test_gcp_refuses_a_service_that_could_decrypt():
     with pytest.raises(AssertionError, match="service_members"):
-        _render(tmp_path, "seal-gcp", decrypt_members=[*GCP_OPERATORS, GCP_SERVICES[2]])
+        SEALS["seal-gcp"][GCP_SERVICE_DECRYPTS]
 
 
 # -- what privacy.sealing accepts ------------------------------------------------
