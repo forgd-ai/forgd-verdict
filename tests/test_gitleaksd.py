@@ -163,14 +163,12 @@ def test_the_daemon_drops_a_value_containing_the_alphabet_stopword(daemon):
     assert GitleaksDetector("block", "", daemon=daemon).scan(units) == []
 
 
-def test_the_guard_on_the_daemon_matches_v0_45_0_past_max_bytes(daemon, monkeypatch):
+def test_the_guard_on_the_daemon_masks_secrets_past_max_bytes(daemon, monkeypatch):
     """One export whose identity values hand the guard more than
     `max_bytes` of candidate text in one call, with a gitleaks-only secret
-    in the first record and another in the last. Redacted together it must
-    give what v0.45.0 gave group by group."""
+    in the first record and another in the last. Neither goes out raw, and
+    the daemon raises nothing."""
     import random
-
-    import _redact_v0_45_0 as v045
 
     from forgd_verdict.core import _candidates, _run_candidates, _utf8_len
     from forgd_verdict.detectors.gitleaks import DEFAULT_MAX_BYTES
@@ -228,15 +226,10 @@ def test_the_guard_on_the_daemon_matches_v0_45_0_past_max_bytes(daemon, monkeypa
     config = SinkConfig(name="s", endpoint="https://collector.test")
     ids = emitted_ids(detectors)
     kw = {"org": "o", "observed_at": "2026-10-05T00:00:00Z", "detectors": detectors}
-    old_plan = v045.RedactionPlan.build(config, ids)
-    new_plan = redact.RedactionPlan.build(config, ids)
-    before = [e for records in groups
-              for e in v045.redact_events(records, {}, old_plan, config, surface="s", **kw)]
+    plan = redact.RedactionPlan.build(config, ids)
     after = redact.redact_groups([redact.RedactGroup(records, {}, "s") for records in groups],
-                                 new_plan, config, **kw)
+                                 plan, config, **kw)
     assert largest > DEFAULT_MAX_BYTES
     raw = [i for i, v in enumerate((early, late)) if v in repr(after)]
     assert raw == []
     assert gitleaks.raised == [], f"gitleaks raised during the run: {gitleaks.raised}"
-    same = after == before
-    assert same

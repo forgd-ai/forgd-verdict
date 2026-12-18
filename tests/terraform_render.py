@@ -483,33 +483,6 @@ def render_aks_stack_once(tmp: Path, variables: dict, *, source: Path = TERRAFOR
     return _render_stack_once(tmp, source, variables)
 
 
-def at_commit(tmp: Path, name: str, commit: str) -> Path:
-    """Module `name` as it was at `commit`, extracted under `tmp`. Skips
-    where the commit is not in this repository's history."""
-    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT).returncode:
-        pytest.skip(f"{commit} is not in this repository's history")
-    import tarfile
-    archive = subprocess.run(["git", "archive", commit, f"deploy/terraform/modules/{name}"],
-                             cwd=ROOT, capture_output=True, check=True).stdout
-    tmp.mkdir(parents=True, exist_ok=True)
-    (tmp / "module.tar").write_bytes(archive)
-    with tarfile.open(tmp / "module.tar") as t:
-        t.extractall(tmp, filter="data")
-    return tmp / "deploy" / "terraform" / "modules" / name
-
-
-def versus_commit(tmp: Path, name: str, variables: dict, commit: str) -> list[str]:
-    """Every difference between module `name` at `commit` and now, both
-    given `variables`."""
-    kw = {**MODULES[name], "plugins": plugin_dir(module(name))}
-    source = at_commit(tmp / "src", name, commit)
-    with ThreadPoolExecutor(2) as pool:
-        old = pool.submit(render, tmp / "old", source, variables, **kw)
-        new = pool.submit(render, tmp / "new", module(name), variables, **kw)
-        (old, old_noise), (new, new_noise) = old.result(), new.result()
-    return diff(old, new, old_noise & new_noise)
-
-
 def render_aks_stack(tmp: Path, variables: dict, **kw) -> tuple[dict, set[tuple]]:
     """The rendering, twice, and the paths in it a mock left random."""
     first = render_aks_stack_once(tmp / "a", variables, **kw)

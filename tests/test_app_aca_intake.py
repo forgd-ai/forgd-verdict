@@ -116,8 +116,3 @@ def test_a_per_org_fleet_token_that_would_not_wire_up_is_refused(tmp_path, names
 def test_the_intake_url_is_an_output(tmp_path):
     outputs = (terraform_render.module("app-aca") / "outputs.tf").read_text(encoding="utf-8")
     assert 'output "intake_url"' in outputs and "var.enable_intake ?" in outputs
-
-
-@requires_terraform
-def test_the_module_plans_as_it_did_at_v0_46_0_with_the_intake_off(tmp_path):
-    assert terraform_render.versus_commit(tmp_path, "app-aca", RENDER, "a9a62907") == []

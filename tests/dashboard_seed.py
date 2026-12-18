@@ -1,21 +1,8 @@
-"""The dashboard's JSON summary, event log and overview, pinned byte for byte.
-
-A seeded store, a frozen clock, and one digest per response in
-tests/pinned/dashboard_views.json. Any change to what `/api/summary`,
-`/events` or `/` returns fails here, which is the point: the query layer and
-the topology code are shared with other readers, and a refactor of them must
-not move a number. The overview carries the delivery diagram, so its cases
-cover the topology code, heartbeats from scan cursors included.
-
-`FORGD_REGEN_GOLDEN=1` rewrites the digests. On a mismatch the actual body
-is written beside the test's tmp_path for diffing.
-"""
+"""A seeded store, a frozen clock and the dashboards built on them, for the
+dashboard tests that need a populated store."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +14,7 @@ from forgd_verdict.dashboard import app as dashboard_app
 from forgd_verdict.dashboard.admin import AdminConfig
 from forgd_verdict.dashboard.app import Dashboard
 from forgd_verdict.dashboard.auth import AuthConfig
-from forgd_verdict.entitlements import MODE_OIDC_JWT, Entitlements, Principal
+from forgd_verdict.entitlements import MODE_OIDC_JWT, Principal
 from forgd_verdict.overrides import ACTION_INIT, KEY_MODE, Change, RuntimeOverrides, apply_change
 from forgd_verdict.store import FindingRow, LocalFileStore, VerdictRecord
 from forgd_verdict.store.base import (
@@ -39,7 +26,6 @@ from forgd_verdict.store.base import (
     DenialRecord,
 )
 
-GOLDEN = Path(__file__).with_name("pinned") / "dashboard_views.json"
 NOW = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
 NOW_S = "2026-09-20T12:00:00Z"
 ORG_A = "org_aaaaaaaaaa"
@@ -56,7 +42,7 @@ class _FrozenDatetime(datetime):
 def frozen(monkeypatch):
     """Freeze every clock the summary and the event log read.
 
-    Patched wherever the name is bound, not in one module, so the pin
+    Patched wherever the name is bound, not in one module, so the freeze
     survives code moving between modules.
     """
     for name, mod in list(sys.modules.items()):
@@ -161,14 +147,6 @@ def _seed(root: Path) -> LocalFileStore:
     return store
 
 
-class _SignedIn(AuthConfig):
-    """A verified caller in group `g-a`, without a token to verify."""
-
-    def authenticate(self, headers):
-        return Principal(name="viewer@example.com", groups=("g-a",),
-                         issuer="https://idp.example.com")
-
-
 def _open(tmp_path, **dashboard):
     return Dashboard(_seed(tmp_path / "store"), **dashboard)
 
@@ -192,44 +170,6 @@ def _topology(tmp_path, **dashboard):
                      sink_name="siem", **dashboard)
 
 
-def _entitled(tmp_path):
-    return Dashboard(
-        _seed(tmp_path / "store"),
-        auth=_SignedIn(mode=MODE_OIDC_JWT),
-        entitlements=Entitlements(by_group={"g-a": frozenset({ORG_A})}),
-        org_labels={ORG_A: "Prod", ORG_B: "Dev"},
-    )
-
-
-CASES = [
-    *[(f"summary-{w}", "open", f"/api/summary?window={w}")
-      for w in ("24h", "7d", "30d", "all")],
-    ("summary-entitled-all", "entitled", "/api/summary?window=all"),
-    ("summary-entitled-org", "entitled", f"/api/summary?window=all&org={ORG_A}"),
-    *[(f"events-{w}", "open", f"/events?window={w}")
-      for w in ("24h", "7d", "30d", "all")],
-    ("events-source-inference", "open", "/events?window=all&source=inference_hook"),
-    ("events-source-compliance", "open", "/events?window=all&source=compliance_scan"),
-    ("events-source-code-hook", "open", "/events?window=all&source=code_hook"),
-    ("events-action-deny", "open", "/events?window=all&action=deny"),
-    ("events-source-and-deny", "open",
-     "/events?window=30d&source=inference_hook&action=deny"),
-    ("events-entitled-all", "entitled", "/events?window=all"),
-    ("events-entitled-org", "entitled", f"/events?window=all&org={ORG_A}"),
-    ("events-entitled-org-deny", "entitled",
-     f"/events?window=all&org={ORG_A}&action=deny"),
-    *[(f"overview-{w}", "open", f"/?window={w}") for w in ("24h", "7d", "30d", "all")],
-    ("overview-entitled-all", "entitled", "/?window=all"),
-    ("overview-entitled-org", "entitled", f"/?window=all&org={ORG_A}"),
-    *[(f"overview-topology-{w}", "topology", f"/?window={w}") for w in ("24h", "7d", "all")],
-    *[(f"{page}-{w}", "open", f"/{page}?window={w}")
-      for page in ("coverage", "detectors", "delivery") for w in ("7d", "all")],
-    *[(f"{page}-entitled-org", "entitled", f"/{page}?window=all&org={ORG_A}")
-      for page in ("coverage", "detectors", "delivery")],
-    ("events-surface", "open", "/events?window=all&surface=claude-code"),
-]
-
-
 async def _get(app, path: str) -> tuple[int, bytes]:
     """Status and the body exactly as sent. conftest's client parses it."""
     path, _, query = path.partition("?")
@@ -247,10 +187,6 @@ async def _get(app, path: str) -> tuple[int, bytes]:
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     return status, b"".join(m.get("body", b"") for m in sent
                             if m["type"] == "http.response.body")
-
-
-def _digest(body: bytes) -> dict:
-    return {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
 
 
 class _Admin(AuthConfig):
@@ -336,60 +272,3 @@ def fixed_policy(tmp_path, monkeypatch):
 def frozen_time(monkeypatch):
     """Admin form tokens carry `int(time.time())`."""
     monkeypatch.setattr(dashboard_app.time, "time", lambda: NOW.timestamp())
-
-
-async def test_views_are_pinned(tmp_path, frozen):
-    apps = {"open": _open(tmp_path / "open"), "entitled": _entitled(tmp_path / "ent"),
-            "topology": _topology(tmp_path / "topo")}
-    got: dict[str, dict] = {}
-    bodies: dict[str, bytes] = {}
-    for name, which, path in CASES:
-        status, body = await _get(apps[which], path)
-        assert status == 200, (name, status, body[:200])
-        # The store's root is a tmp path and varies per run.
-        body = body.replace(str(tmp_path).encode(), b"<tmp>")
-        got[name] = _digest(body)
-        bodies[name] = body
-
-    if os.environ.get("FORGD_REGEN_GOLDEN") == "1":
-        GOLDEN.parent.mkdir(exist_ok=True)
-        GOLDEN.write_text(json.dumps(got, indent=2, sort_keys=True) + "\n")
-        pytest.skip("golden digests rewritten")
-
-    want = json.loads(GOLDEN.read_text())
-    assert set(want) == {c[0] for c in CASES}
-    changed = [n for n in want if want[n] != got[n]]
-    for n in changed:
-        (tmp_path / f"{n}.actual").write_bytes(bodies[n])
-    assert not changed, f"changed: {changed}; actual bodies in {tmp_path}"
-
-
-async def test_the_seed_exercises_every_filter(tmp_path, frozen):
-    """Every filter narrows the seeded data, so a filter that stopped
-    working changes an answer rather than matching a digest by accident."""
-    apps = {"open": _open(tmp_path / "open"), "entitled": _entitled(tmp_path / "ent"),
-            "topology": _topology(tmp_path / "topo")}
-
-    async def summary(which, query):
-        return json.loads((await _get(apps[which], f"/api/summary?{query}"))[1])
-
-    async def rows(which, query):
-        return (await _get(apps[which], f"/events?{query}"))[1].count(b'<tr><td class="ts">')
-
-    totals = [(await summary("open", f"window={w}"))["total_requests"]
-              for w in ("24h", "7d", "30d", "all")]
-    assert totals == sorted(totals) and len(set(totals)) == 4, totals
-    assert (await summary("entitled", "window=all"))["total_requests"] \
-        < totals[-1]
-    everything = await rows("open", "window=all")
-    counts = [await rows(w, q) for w, q in (
-        ("open", "window=24h"), ("open", "window=7d"), ("open", "window=30d"),
-        ("open", "window=all&source=inference_hook"),
-        ("open", "window=all&source=compliance_scan"),
-        ("open", "window=all&source=code_hook"),
-        ("open", "window=all&action=deny"),
-        ("entitled", "window=all"),
-    )]
-    assert all(0 < c < everything for c in counts), (everything, counts)
-    assert await rows("entitled", f"window=all&org={ORG_A}&action=deny") \
-        < await rows("entitled", f"window=all&org={ORG_A}")

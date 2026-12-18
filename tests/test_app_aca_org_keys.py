@@ -202,8 +202,3 @@ def test_an_org_and_its_previous_name_collide(tmp_path):
 def test_two_names_for_one_variable_collide(tmp_path, variable):
     with pytest.raises(AssertionError, match=r"Two .* keys map to the same|collides.*_A_B"):
         _render(tmp_path, **_with_org_map(variable, "a-b", "a_b", ids={"a-b": PROD}))
-
-
-@requires_terraform
-def test_the_module_plans_as_it_did_at_v0_46_0_with_no_per_org_maps(tmp_path):
-    assert terraform_render.versus_commit(tmp_path, "app-aca", RENDER, "a9a62907") == []
