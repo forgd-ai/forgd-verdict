@@ -23,17 +23,15 @@ import terraform_render
 import test_app_aca as aca
 import test_app_aca_admins as aca_admins
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from hcl_text import _attr, _close, _walk
 from test_app_ecs import (
     ARN,
     MAIN,
     MODULE,
     REF,
     REQUIRED,
-    _attr,
-    _close,
     _files,
     _resources,
-    _walk,
     requires_terraform,
     terraform,
 )

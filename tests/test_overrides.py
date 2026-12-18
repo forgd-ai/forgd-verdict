@@ -1240,6 +1240,7 @@ def test_recovery_after_retirement_keeps_the_markers_retired(store):
     with pytest.raises(NoChange, match="already retired"):
         _migrate(store)
 
+
 def test_recovery_before_any_migration_is_not_retired(store):
     _obj(store, **{KEY_MODE: "enforce"})
     _control(store).unlink()
@@ -1395,6 +1396,7 @@ def test_a_start_naming_a_migration_whose_bytes_changed_is_refused(store):
     assert (snap.status, snap.error) == (
         "invalid", "chain_hash_mismatch")
 
+
 def test_recover_has_no_keep_markers_option():
     assert "keep_markers" not in inspect.signature(apply_change).parameters
 
@@ -1420,6 +1422,7 @@ def test_a_migration_that_conflicted_does_not_retire_a_recovery(store, monkeypat
     assert not applied.state.legacy_markers_retired
     assert applied.record["retired_by"] is None
     assert _reader(store).refresh().status == "ok"
+
 
 def test_a_migration_with_no_outcome_still_retires_a_recovery(store):
     """Mutation: count a migration only with an `applied` outcome."""

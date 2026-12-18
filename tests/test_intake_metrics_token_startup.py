@@ -4,7 +4,7 @@ server and the collector do."""
 from __future__ import annotations
 
 import pytest
-from test_intake_fleet import _policy
+from intake_fixtures import _policy
 
 from forgd_verdict.intake.app import Intake
 

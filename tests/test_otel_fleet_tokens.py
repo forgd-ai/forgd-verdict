@@ -12,9 +12,9 @@ import pytest
 import test_app_aca_admins as aca
 import test_app_cloudrun as cloudrun
 import test_app_ecs as ecs
+from helm_render import env_of, helm, pod_specs, render, render_error
 from terraform_render import Renders
 from test_app_aca import requires_terraform
-from test_helm_chart import env_of, helm, pod_specs, render, render_error
 
 requires_helm = pytest.mark.skipif(helm is None, reason="helm is not installed")
 

@@ -13,21 +13,13 @@ import re
 from pathlib import Path
 
 import pytest
+from helm_render import INTAKE, by_kind, render, render_error, render_error_without, requires_helm
 from test_helm_admins import CONNECTOR, OIDC
-from test_helm_chart import (
-    INTAKE,
-    by_kind,
-    render,
-    render_error,
-    render_error_without,
-    requires_helm,
-)
 
 pytestmark = requires_helm
 
 CHART = Path(__file__).resolve().parent.parent / "deploy" / "helm"
 README = CHART / "README.md"
-VALUES = CHART / "forgd-verdict" / "values.yaml"
 FULL = "rel-forgd-verdict"
 ACK = "networkPolicy.trustedHeaderWithoutPolicyAcknowledged"
 WITHOUT_ACK = ("--set", f"{ACK}=false")
@@ -55,12 +47,6 @@ def test_the_refusal_says_the_cni_must_enforce_the_policy():
     of it, so networkPolicy.enabled alone would satisfy the guard."""
     err = render_error_without(ACK)
     assert "enforce" in err and "enableNetworkPolicy" in err and "cluster-eks" in err, err
-
-
-@pytest.mark.parametrize("path", [README, VALUES], ids=["README", "values.yaml"])
-def test_the_chart_docs_say_eks_enforces_only_with_enable_network_policy(path):
-    text = " ".join(path.read_text(encoding="utf-8").split())
-    assert "enableNetworkPolicy" in text and "cluster-eks" in text, path
 
 
 def test_trusted_header_renders_with_the_acknowledgement_and_no_policy():

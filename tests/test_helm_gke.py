@@ -13,7 +13,7 @@ import subprocess
 
 import pytest
 import yaml
-from test_helm_chart import (
+from helm_render import (
     BASE,
     CHART,
     EKS_VALUES,

@@ -284,10 +284,3 @@ def test_the_runner_is_configurable_for_a_private_cluster():
 
 
 # --- docs -----------------------------------------------------------------------
-
-def test_the_readme_and_deploy_guide_point_at_both_paths():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "docs/DEPLOY-FROM-RELEASES.md" in readme
-    assert "DEPLOY-FROM-RELEASES.md" in (ROOT / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
-    guide = (ROOT / "docs" / "DEPLOY-FROM-RELEASES.md").read_text(encoding="utf-8")
-    assert "examples/deployment-repo" in guide

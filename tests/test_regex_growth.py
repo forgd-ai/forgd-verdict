@@ -117,6 +117,7 @@ RULE_PREFIXES: dict[str, tuple[str, ...]] = {
     "shell:remote-exec": ("curl ", "curl | ", "wget | sudo "),
 }
 
+
 def _finditer(pattern: re.Pattern[str]) -> Callable[[str], object]:
     def scan(text: str) -> None:
         for _match in pattern.finditer(text):

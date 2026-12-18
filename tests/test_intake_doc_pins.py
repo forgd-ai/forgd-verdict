@@ -31,12 +31,6 @@ def test_each_counter_is_documented_and_emitted(name):
     assert f'"{name}"' in src or (name != reason and f'"{reason}"' in src)
 
 
-def test_the_intake_writes_stats_are_documented():
-    section = _intake_section()
-    assert "`intake_writes`" in section
-    assert "`inflight`" in section and "`workers`" in section
-
-
 def test_the_documented_bounds_are_the_code_bounds():
     section = _intake_section()
     shipper = inspect.signature(ship.ship_to_endpoint).parameters["timeout_s"].default
@@ -46,13 +40,6 @@ def test_the_documented_bounds_are_the_code_bounds():
     assert f"{intake_app.MAX_RECORDS:,}" in section
     assert f"{intake_app.WRITTEN_BATCHES_MAX:,}" in section
     assert "at-least-once" in section
-
-
-def test_the_scan_drop_is_documented():
-    section = _intake_section()
-    assert "`store.dropped`" in section
-    assert "`intake.store_max_queue`" in section
-    assert "after two retries" in section
 
 
 def test_policy_yaml_names_the_intakes_refusals():

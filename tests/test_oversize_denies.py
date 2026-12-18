@@ -133,7 +133,7 @@ def test_the_hook_denies_an_oversize_prompt(case, tmp_path):
 
 
 def _otel_record(prompt: str):
-    from test_otel_payload import RESOURCE, logs_json
+    from otlp_payloads import RESOURCE, logs_json
 
     from forgd_verdict.otel.payload import decode
 

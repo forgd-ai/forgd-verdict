@@ -19,9 +19,9 @@ import pytest
 import terraform_render
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from hcl_text import _attr, _blocks, _walk
 from test_app_aca import MODULE, REQUIRED, _flat, _top, requires_terraform, terraform
 from test_app_aca import ON as CONNECTOR_ON
-from test_app_ecs import _attr, _blocks, _walk
 
 from forgd_verdict.overrides_signing import encode
 
@@ -545,7 +545,6 @@ def test_a_writer_roles_list_that_always_names_intake_is_caught(tmp_path):
     envs = _envs(terraform_render.render_edited(tmp_path, "app-aca", {**RENDER, **RENDER_ON}, [ACA_EDIT]))
     assert {e[WRITER_ROLES] for e in envs.values()} == {"verdict,collector,intake,ingest"}
     assert len(writer_roles_problems(envs)) == len(envs)
-
 
 
 # --- the lockout verification's inputs, over the full rendering ---------------------

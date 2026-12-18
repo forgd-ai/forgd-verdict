@@ -16,6 +16,27 @@ from urllib.parse import urlencode
 
 import pytest
 from conftest import DETECTORS, FAKE_GITHUB_TOKEN, OVERRIDES_KEY
+from dashboard_admin_fixtures import (  # noqa: F401 - auth, pem and store are fixtures
+    AUDIENCE,
+    HEADER,
+    ISSUER,
+    KEY,
+    ORIGIN,
+    _admins,
+    _app,
+    _call,
+    _form,
+    _headers,
+    _init,
+    _logged,
+    _mode,
+    _principal,
+    _refusals,
+    _token,
+    auth,
+    pem,
+    store,
+)
 
 from forgd_verdict.dashboard.admin import TOKEN_TTL_S, AdminConfig, TokenRefused
 from forgd_verdict.dashboard.app import Dashboard, create_app
@@ -40,114 +61,7 @@ from forgd_verdict.policy import Policy, redacted
 from forgd_verdict.store import LocalFileStore, VerdictRecord
 from forgd_verdict.store.base import FindingRow, StoreReadError
 
-jwt = pytest.importorskip("jwt", reason="needs forgd-verdict[dashboard]")
-from cryptography.hazmat.primitives import serialization  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
-
-ISSUER = "https://login.example/v2.0"
-AUDIENCE = "api://forgd-dashboard"
-ORIGIN = "https://dash.example.com"
-KEY = "k" * 40
-HEADER = "authorization"
-
 pytestmark = pytest.mark.usefixtures("control_identity", "signing_env")
-
-
-@pytest.fixture(scope="module")
-def pem():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key, key.private_bytes(serialization.Encoding.PEM,
-                                  serialization.PrivateFormat.PKCS8,
-                                  serialization.NoEncryption())
-
-
-def _token(pem, **claims):
-    body = {"iss": ISSUER, "aud": AUDIENCE, "sub": "user-1", "preferred_username": "dana",
-            "groups": ["forgd-operators"], "exp": int(time.time()) + 600,
-            "iat": int(time.time()) - 10}
-    body.update(claims)
-    return "Bearer " + jwt.encode({k: v for k, v in body.items() if v is not None},
-                                  pem[1], algorithm="RS256")
-
-
-@pytest.fixture
-def auth(pem, monkeypatch):
-    cfg = AuthConfig.parse({"mode": MODE_OIDC_JWT, "header": HEADER,
-                            "jwks_url": "https://example.invalid/keys",
-                            "issuer": ISSUER, "audience": AUDIENCE})
-
-    class _Signing:
-        key = pem[0].public_key()
-
-    class _Client:
-        def get_signing_key_from_jwt(self, _token):
-            return _Signing()
-
-    monkeypatch.setattr(cfg, "_keys", lambda *_: _Client())
-    return cfg
-
-
-def _admins(auth, **raw):
-    return AdminConfig.parse({"groups": [{"group": "forgd-operators"}],
-                              "allowed_origins": [ORIGIN], "form_key": KEY, **raw}, auth)
-
-
-@pytest.fixture
-def store(tmp_path):
-    return LocalFileStore(tmp_path / "s", instance="t")
-
-
-def _init(store):
-    apply_change(store, {"name": "ops"}, Change(ACTION_INIT), detectors=DETECTORS, signing_key=OVERRIDES_KEY)
-
-
-def _app(store, auth, admins=True, baseline="observe"):
-    overrides = RuntimeOverrides(store, "dashboard", baseline={KEY_MODE: baseline})
-    overrides.refresh()
-    return Dashboard(store, auth=auth, admins=_admins(auth) if admins else None,
-                     overrides=overrides, baseline_mode=baseline)
-
-
-async def _call(app, method, path, headers=None, body=b"", query=b""):
-    sent = []
-    chunks = [body]
-
-    async def receive():
-        return {"type": "http.request", "body": chunks.pop(0) if chunks else b"",
-                "more_body": False}
-
-    async def send(msg):
-        sent.append(msg)
-
-    raw = [(k.encode(), v.encode()) for k, v in (headers or {}).items()]
-    await app({"type": "http", "method": method, "path": path, "query_string": query,
-               "headers": raw}, receive, send)
-    start = next(m for m in sent if m["type"] == "http.response.start")
-    out = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    return start["status"], dict(start["headers"]), out
-
-
-def _principal(**kw):
-    return Principal(name="dana", groups=("forgd-operators",), issuer=ISSUER,
-                     subject="user-1", **kw)
-
-
-def _form(app, action, key, value, revision=0, principal=None, issued=None):
-    token = app.admins.mint(principal or _principal(), action, key, value, revision,
-                            issued if issued is not None else int(time.time()))
-    return urlencode({"action": action, "key": key, "value": value, "token": token}).encode()
-
-
-def _headers(pem, **extra):
-    base = {HEADER: _token(pem), "origin": ORIGIN,
-            "content-type": "application/x-www-form-urlencoded"}
-    base.update(extra)
-    return {k: v for k, v in base.items() if v is not None}
-
-
-def _mode(store):
-    found = store.read_control()
-    return parse_state(found.body).value(KEY_MODE) if found.status == "ok" else None
 
 
 # -- off by default --------------------------------------------------------
@@ -247,7 +161,6 @@ def test_create_app_refuses_admins_without_a_form_key(tmp_path, monkeypatch):
         create_app(str(tmp_path / "s"))
 
 
-
 def _admin_policy(tmp_path, monkeypatch):
     policy = tmp_path / "policy.yaml"
     policy.write_text(json.dumps({"dashboard": {
@@ -302,6 +215,7 @@ async def test_without_the_control_identity_an_admin_action_is_refused(store, au
     for path in ("/policy", "/events"):
         _, _, body = await _call(app, "GET", path, {HEADER: _token(pem)})
         assert b'method="post"' not in body
+
 
 def test_the_form_key_is_redacted_on_the_policy_tab():
     out = redacted(Policy(raw={"dashboard": {"admins": {"form_key": KEY}}}),
@@ -715,15 +629,6 @@ async def test_a_refusal_never_logs_a_raw_action_or_origin(store, auth, pem, cap
     origins = [r.fields.get("origin") for r in caplog.records
                if getattr(r, "fields", {}).get("reason") == "origin"]
     assert origins == ["malformed", "https://evil.example"]
-
-
-
-def _logged(caplog) -> str:
-    return caplog.text + json.dumps([getattr(r, "fields", {}) for r in caplog.records], default=str)
-
-
-def _refusals(caplog) -> list[dict]:
-    return [r.fields for r in caplog.records if r.getMessage() == "dashboard admin action refused"]
 
 
 def _salted(tmp_path, monkeypatch, salt):

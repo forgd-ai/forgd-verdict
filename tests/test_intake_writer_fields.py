@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 from conftest import ASGIClient
-from test_intake_fleet import (
+from intake_fixtures import (  # noqa: F401
     AGENT_TOKEN,
     ALICE_TOKEN,
     FLEET_TOKEN,
@@ -17,7 +17,7 @@ from test_intake_fleet import (
     _ndjson,
     _policy,
     _stored,
-    org_env,  # noqa: F401
+    org_env,
 )
 
 from forgd_verdict.metadata import opaque_id

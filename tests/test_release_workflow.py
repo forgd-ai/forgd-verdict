@@ -156,6 +156,71 @@ def test_each_script_logs_in_with_the_tool_it_then_uses():
     assert checked >= 3, checked
 
 
+def _pushes_attestation(step: dict) -> bool:
+    return (step.get("uses", "").startswith("actions/attest-build-provenance@")
+            and str(step.get("with", {}).get("push-to-registry", "")).lower() == "true")
+
+
+def test_each_pushed_attestation_follows_a_docker_login_to_ghcr():
+    """An attestation pushed to a registry is pushed with Docker's
+    credentials. Mutation: drop the login from a job that attests."""
+    pushed = 0
+    for name, job in _jobs().items():
+        steps = job.get("steps", [])
+        for i, step in enumerate(steps):
+            if _pushes_attestation(step):
+                pushed += 1
+                assert any(_docker_login(s) for s in steps[:i]), (name, step.get("name"))
+    assert pushed, "no job pushes an attestation"
+
+
+# --- one approval -------------------------------------------------------------------
+
+def _gated() -> dict:
+    return {name: job for name, job in _jobs().items() if job.get("environment")}
+
+
+def test_publishing_jobs_share_the_pypi_environment():
+    """One review covers every gated job. Mutation: give one job another
+    environment."""
+    gated = _gated()
+    assert set(gated) == {"images", "chart", "pypi"}
+    assert {job["environment"] for job in gated.values()} == {"pypi"}
+
+
+def test_no_gated_job_waits_on_another():
+    """They reach the gate together. Mutation: make pypi need images."""
+    gated = _gated()
+    for name, job in gated.items():
+        assert not _needs(job) & set(gated), name
+
+
+def test_github_release_runs_after_every_gated_job():
+    assert set(_gated()) <= _needs(_jobs()["github-release"])
+
+
+# --- the verifier asset ---------------------------------------------------------------
+
+def _release_steps() -> dict[str, str]:
+    return {s.get("name"): s.get("run", "") for s in _jobs()["github-release"]["steps"]}
+
+
+def test_the_verifier_comes_from_the_checked_wheel():
+    """verify_deployment.sh is taken from the core wheel after its checksum
+    is checked. Mutation: extract before the check."""
+    notes = _release_steps()["Write the release notes"]
+    check = notes.index("sha256sum --check --strict --quiet")
+    extract = notes.index("forgd_verdict/verify_deployment.sh")
+    assert check < extract
+    assert 'unzip -p "dist/forgd_verdict-$VERSION-py3-none-any.whl"' in notes
+
+
+def test_the_verifier_is_summed_and_attached():
+    steps = _release_steps()
+    assert "sha256sum hook.txt verify_deployment.sh" in steps["Write the release notes"]
+    assert '"$OUT/verify_deployment.sh"' in steps["Create the release"]
+
+
 # --- already published ------------------------------------------------------------
 
 def _step(job: str, text: str) -> dict:

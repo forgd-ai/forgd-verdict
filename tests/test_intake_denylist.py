@@ -6,7 +6,7 @@ import json
 
 import pytest
 from conftest import DETECTORS, FAKE_AWS_KEY, OVERRIDES_KEY, OVERRIDES_PUBLIC_TEXT, ASGIClient
-from test_intake_fleet import FLEET_TOKEN, _headers, _ndjson, _policy, _rec
+from intake_fixtures import FLEET_TOKEN, _headers, _ndjson, _policy, _rec
 
 from forgd_verdict import __version__
 from forgd_verdict.intake.app import Intake
@@ -38,7 +38,7 @@ pytestmark = pytest.mark.usefixtures("control_identity", "signing_env")
 
 @pytest.fixture(autouse=True)
 def org_env(monkeypatch):
-    from test_intake_fleet import ORG_DEV, ORG_PROD
+    from intake_fixtures import ORG_DEV, ORG_PROD
 
     monkeypatch.setenv("FORGD_ORG_ID_PROD", ORG_PROD)
     monkeypatch.setenv("FORGD_ORG_ID_DEV", ORG_DEV)

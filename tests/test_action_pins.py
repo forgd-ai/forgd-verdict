@@ -174,7 +174,6 @@ def test_every_setup_uv_is_the_same_pin_and_names_a_uv_version():
     assert len(versions) == 1, sorted(versions)
 
 
-
 def test_install_gitleaks_verifies_the_checksum_on_a_cache_hit_too():
     """The cache holds the downloaded tarball, so the checksum and the
     extraction run whether or not the cache hit."""

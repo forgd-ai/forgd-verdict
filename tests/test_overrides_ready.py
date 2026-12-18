@@ -104,6 +104,8 @@ COLD = {case: _cold(case) for case in BREAK}
 def _invalid(root, monkeypatch):
     _seed(root)
     _corrupt(root, monkeypatch)
+
+
 STATUS = {"absent with audit records": "absent", "audit list fails": "absent",
           "unreadable": "unreadable", "invalid": "invalid"}
 
@@ -326,7 +328,7 @@ def _dashboard_on(monkeypatch):
 @pytest.mark.parametrize("case", COLD)
 async def test_a_cold_dashboard_is_not_ready_and_shows_the_banner(case, tmp_path, monkeypatch):
     """Mutation: answer 200 from the dashboard's /readyz, or readiness from /healthz."""
-    from test_dashboard_admin import _call
+    from dashboard_admin_fixtures import _call
 
     root = tmp_path / "s"
     COLD[case](root, monkeypatch)
@@ -342,7 +344,7 @@ async def test_a_cold_dashboard_is_not_ready_and_shows_the_banner(case, tmp_path
 
 
 async def test_a_dashboard_banner_names_orphaned_audit_records(tmp_path, monkeypatch):
-    from test_dashboard_admin import _call
+    from dashboard_admin_fixtures import _call
 
     root = tmp_path / "s"
     COLD["absent with audit records"](root, monkeypatch)
@@ -355,7 +357,7 @@ async def test_a_dashboard_banner_names_orphaned_audit_records(tmp_path, monkeyp
 async def test_a_dashboard_on_an_uninitialized_store_is_not_ready_until_init(
         tmp_path, monkeypatch):
     """Mutation: exempt the dashboard from the uninitialized check."""
-    from test_dashboard_admin import _call
+    from dashboard_admin_fixtures import _call
 
     root = tmp_path / "s"
     _dashboard_on(monkeypatch)
@@ -373,7 +375,7 @@ async def test_a_dashboard_on_an_uninitialized_store_is_not_ready_until_init(
 
 
 async def test_a_dashboard_is_ready_on_a_valid_object_and_when_off(tmp_path, monkeypatch):
-    from test_dashboard_admin import _call
+    from dashboard_admin_fixtures import _call
 
     _dashboard_on(monkeypatch)
     _seed(tmp_path / "s")
@@ -510,7 +512,7 @@ async def test_a_route_an_image_does_not_serve_fails_every_readiness_probe(
     if name == "connector":
         status, _ = await _connector_get(root, ON, tmp_path, "/no-such-route")
     elif name == "dashboard":
-        from test_dashboard_admin import _call
+        from dashboard_admin_fixtures import _call
 
         _dashboard_on(monkeypatch)
         status, _, _ = await _call(_dashboard(root, ON, tmp_path, monkeypatch), "GET",

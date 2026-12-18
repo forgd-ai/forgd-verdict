@@ -10,7 +10,7 @@ other field outside its shape is replaced or recomputed.
 from __future__ import annotations
 
 import pytest
-from test_intake_fleet import org_env  # noqa: F401
+from intake_fixtures import org_env  # noqa: F401
 from test_intake_writer_fields import _hook_rec, _ship
 
 from forgd_verdict.store.base import FindingRow

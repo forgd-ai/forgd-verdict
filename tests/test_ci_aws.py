@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_app_ecs import _attr, _blocks, _bracket, _walk
+from hcl_text import _attr, _blocks, _bracket, _walk
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "ci-aws"

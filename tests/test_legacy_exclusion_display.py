@@ -15,7 +15,7 @@ import re
 
 import pytest
 from conftest import DETECTORS, FAKE_GITHUB_TOKEN, OVERRIDES_KEY, make_policy
-from test_dashboard_admin import (  # noqa: F401 - fixtures
+from dashboard_admin_fixtures import (  # noqa: F401 - fixtures
     HEADER,
     _app,
     _call,

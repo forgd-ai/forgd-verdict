@@ -42,9 +42,9 @@ import test_app_aca_admins as aca_admins
 import test_app_cloudrun_admins as cloudrun_admins
 import test_app_ecs_admins as ecs_admins
 import yaml
+from helm_render import CHART, INTAKE, _argv, render, requires_helm
 from test_app_aca import requires_terraform
 from test_helm_admins import ADMINS, CONNECTOR, CONTROL_ID, VERIFY_KEYS
-from test_helm_chart import CHART, INTAKE, _argv, render, requires_helm
 
 HEALTHZ = "/healthz"
 READYZ = "/readyz"

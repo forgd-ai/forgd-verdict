@@ -12,7 +12,7 @@ import json
 
 import pytest
 from conftest import DETECTORS, OVERRIDES_KEY, OVERRIDES_PUBLIC_TEXT
-from test_dashboard_admin import (  # noqa: F401 - fixtures
+from dashboard_admin_fixtures import (  # noqa: F401 - fixtures
     HEADER,
     _app,
     _call,

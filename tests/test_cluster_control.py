@@ -21,7 +21,7 @@ import test_cluster_connector as conn
 import test_cluster_eks as eks
 import test_cluster_gke as gke
 import yaml
-from test_app_ecs import _attr, _walk
+from hcl_text import _attr, _walk
 
 terraform = shutil.which("terraform")
 requires_terraform = pytest.mark.skipif(terraform is None, reason="terraform is not installed")

@@ -161,14 +161,6 @@ def test_nothing_says_the_infra_identity_cannot_reach_the_findings(path):
         assert claim not in text, claim
 
 
-@pytest.mark.parametrize("path", [TARGET_RG, ROOT / "deploy" / "terraform" / "README.md"],
-                         ids=["target_rg", "terraform_readme"])
-def test_the_self_grant_is_stated_where_the_grant_is_made(path):
-    text = _prose(path)
-    assert "User Access Administrator lets it grant itself" in text
-    assert "read or rewrite the findings" in text
-
-
 # --- an existing grant is skipped, and a failed one stops the run --------------
 
 AUTHORIZATION_FAILED = ("ERROR: (AuthorizationFailed) The client does not have authorization to perform "

@@ -70,7 +70,7 @@ def _otel_batches():
     collector reads: the resource's service and host names, the agent and
     app names and the event-name prefix an unattributed record is reported
     by, and the session, prompt, model and an ordinary record attribute."""
-    from test_otel_payload import logs_json
+    from otlp_payloads import logs_json
 
     attrs = {"session.id": TOKEN, "prompt.id": TOKEN, "model": TOKEN, "note": TOKEN,
              "organization.id": ORG}
@@ -128,7 +128,7 @@ async def test_the_collector_keeps_a_gitleaks_only_value_out_of_every_sink(
 def test_collect_without_a_guard_builds_one_that_includes_subprocess_gitleaks():
     """The token is only in values the scan does not read, so only the
     guard `collect` builds can replace it."""
-    from test_otel_payload import logs_json
+    from otlp_payloads import logs_json
 
     from forgd_verdict.otel.collect import collect
     from forgd_verdict.otel.payload import decode

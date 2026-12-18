@@ -7,8 +7,8 @@ import json
 
 import pytest
 from conftest import FAKE_AWS_KEY, ASGIClient
+from intake_fixtures import FLEET_TOKEN, ORG_DEV, ORG_PROD, _headers, _policy
 from test_intake_denylist import ADMINS, _change, org_env, store  # noqa: F401
-from test_intake_fleet import FLEET_TOKEN, ORG_DEV, ORG_PROD, _headers, _policy
 
 from forgd_verdict.intake.app import Intake
 from forgd_verdict.overrides import ACTION_DENY_DEVICE

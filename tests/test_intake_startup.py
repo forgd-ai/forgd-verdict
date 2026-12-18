@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import pytest
-from test_intake_fleet import FLEET_TOKEN, _policy, org_env  # noqa: F401
+from intake_fixtures import (
+    FLEET_TOKEN,
+    _policy,
+    org_env,  # noqa: F401
+)
 
 from forgd_verdict.intake import __main__ as intake_main
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 import test_helm_gke as gke_mode
-from test_helm_chart import by_kind, render, requires_helm
+from helm_render import by_kind, render, requires_helm
 
 pytestmark = requires_helm
 

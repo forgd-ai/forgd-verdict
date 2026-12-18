@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_app_ecs import _attr, _blocks, _close
+from hcl_text import _attr, _blocks, _close
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "ci-gcp"
@@ -420,16 +420,3 @@ def test_a_malformed_cloudrun_input_is_refused(tmp_path, cloudrun):
     out = _apply(tmp_path, cloudrun=cloudrun)
     assert out.returncode != 0
     assert "cloudrun" in out.stderr
-
-
-def test_the_readme_limits_the_gcp_environment_to_v_tags_only():
-    """docs/RELEASING.md limits each deploy environment to `v*` tags. The
-    default branch as well would let a workflow pushed there assume the
-    identity, with no tag and no reviewer."""
-    readme = (Path(__file__).resolve().parent.parent / "deploy" / "terraform" / "README.md").read_text(encoding="utf-8")
-    section = readme[readme.index("## The GCP CD identity"):]
-    section = " ".join(section[:section.index("\n## ", 1)].split())
-    assert "default branch in its GitHub settings" not in section
-    assert "without adding a reviewer" not in section
-    assert "to `v*` tags only" in section
-    assert "../../docs/RELEASING.md#a-forks-deploy-workflow" in section

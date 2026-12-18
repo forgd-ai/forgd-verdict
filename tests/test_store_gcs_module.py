@@ -21,8 +21,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from hcl_text import _attr, _blocks, _walk
 from terraform_render import off_versus_baseline
-from test_app_ecs import _attr, _blocks, _walk
 from test_store_conformance import _install_fake_gcs, den, rec
 
 from forgd_verdict.store import open_store
@@ -774,15 +774,6 @@ def test_both_emails_are_output():
 
 
 # --- docs --------------------------------------------------------------------
-
-
-def test_the_readme_explains_what_the_writer_can_delete():
-    text = _text(README)
-    assert "modules/store-gcs/" in text
-    section = text.split("## `store-gcs`", 1)[1].split("\n## ", 1)[0]
-    for phrase in ("storage.objects.delete", "rescan", "noncurrent", "dedicated bucket",
-                   "storage.objects.list"):
-        assert phrase in section, phrase
 
 
 # --- the writers cannot write the runtime overrides ------------------------

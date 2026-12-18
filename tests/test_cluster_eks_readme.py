@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from test_app_ecs import _attr, _blocks
+from hcl_text import _attr, _blocks
 
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "deploy" / "terraform" / "README.md"

@@ -14,14 +14,8 @@ import threading
 
 import pytest
 from conftest import ASGIClient
-from test_intake_fleet import (
-    FLEET_TOKEN,
-    SALT,
-    _headers,
-    _ndjson,
-    org_env,  # noqa: F401
-)
-from test_intake_fleet import _policy as _fleet_policy
+from intake_fixtures import FLEET_TOKEN, SALT, _headers, _ndjson, org_env  # noqa: F401
+from intake_fixtures import _policy as _fleet_policy
 
 from forgd_verdict.intake.app import Intake
 from forgd_verdict.models import pseudonym

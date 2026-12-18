@@ -172,7 +172,7 @@ def test_a_record_older_than_two_hours_is_stale(tmp_path):
 
 
 def test_the_dashboard_runs_the_verifier_only_with_admins_on(tmp_path, monkeypatch):
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
 
     from forgd_verdict.dashboard.app import Dashboard
     from forgd_verdict.overrides import ENV_ENABLED, RuntimeOverrides

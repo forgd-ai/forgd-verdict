@@ -11,10 +11,10 @@ import pytest
 import test_app_aca_admins as aca
 import test_app_cloudrun as cloudrun
 import test_app_ecs as ecs
+from helm_render import env_of, helm, pod_specs, render
 from terraform_render import Renders
 from test_app_aca import requires_terraform
 from test_app_aca_intake import _intake
-from test_helm_chart import env_of, helm, pod_specs, render
 
 requires_helm = pytest.mark.skipif(helm is None, reason="helm is not installed")
 
@@ -97,7 +97,7 @@ NO_STATS = {"dashboard", "connector"}
 
 @requires_helm
 def test_every_chart_role_that_serves_stats_holds_the_metrics_token():
-    from test_helm_chart import CONNECTOR_ALL
+    from helm_render import CONNECTOR_ALL
     specs = pod_specs(render(*INTAKE, *CONNECTOR_ALL))
     holds = {role for role, spec in specs.items() if "FORGD_METRICS_TOKEN" in env_of(spec)}
     assert holds >= SERVES_STATS, sorted(SERVES_STATS - holds)
@@ -105,7 +105,7 @@ def test_every_chart_role_that_serves_stats_holds_the_metrics_token():
 
 
 def test_every_aca_role_that_serves_stats_holds_the_metrics_token():
-    from test_helm_chart import aca_env
+    from helm_render import aca_env
     env = aca_env()
     assert {r for r in SERVES_STATS if "FORGD_METRICS_TOKEN" not in env[r]} == set()
     assert {r for r in NO_STATS if "FORGD_METRICS_TOKEN" in env[r]} == set()
