@@ -739,7 +739,6 @@ def test_history_marks_an_unsigned_link_tampered(tmp_path):
     assert ov.history(store, applied.state).tampered == frozenset()
 
 
-
 # -- rotation ---------------------------------------------------------------
 
 

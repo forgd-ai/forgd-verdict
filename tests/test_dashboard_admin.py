@@ -247,7 +247,6 @@ def test_create_app_refuses_admins_without_a_form_key(tmp_path, monkeypatch):
         create_app(str(tmp_path / "s"))
 
 
-
 def _admin_policy(tmp_path, monkeypatch):
     policy = tmp_path / "policy.yaml"
     policy.write_text(json.dumps({"dashboard": {
@@ -302,6 +301,7 @@ async def test_without_the_control_identity_an_admin_action_is_refused(store, au
     for path in ("/policy", "/events"):
         _, _, body = await _call(app, "GET", path, {HEADER: _token(pem)})
         assert b'method="post"' not in body
+
 
 def test_the_form_key_is_redacted_on_the_policy_tab():
     out = redacted(Policy(raw={"dashboard": {"admins": {"form_key": KEY}}}),
@@ -715,7 +715,6 @@ async def test_a_refusal_never_logs_a_raw_action_or_origin(store, auth, pem, cap
     origins = [r.fields.get("origin") for r in caplog.records
                if getattr(r, "fields", {}).get("reason") == "origin"]
     assert origins == ["malformed", "https://evil.example"]
-
 
 
 def _logged(caplog) -> str:

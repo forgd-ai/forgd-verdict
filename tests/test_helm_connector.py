@@ -6,7 +6,7 @@ import json
 
 import pytest
 import test_helm_gke as gke_mode
-from test_helm_chart import (
+from helm_render import (
     GKE_READER,
     READER_ID,
     WRITER_ID,

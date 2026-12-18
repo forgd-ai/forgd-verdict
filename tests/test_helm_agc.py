@@ -8,7 +8,7 @@ the dashboard reached only through oauth2-proxy.
 from __future__ import annotations
 
 import pytest
-from test_helm_chart import render, render_error, requires_helm
+from helm_render import render, render_error, requires_helm
 from test_helm_connector import AUTH as CONNECTOR
 
 pytestmark = requires_helm

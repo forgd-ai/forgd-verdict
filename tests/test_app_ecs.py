@@ -702,14 +702,14 @@ CHART_ONLY = {"PORT": "the entrypoint's default is the container port",
 
 @requires_terraform
 def test_the_environment_is_the_charts_connector_environment(tmp_path):
-    import test_helm_chart as chart
-    if chart.helm is None:
+    import helm_render
+    if helm_render.helm is None:
         pytest.skip("helm is not installed")
     from forgd_verdict.policy import ENV_OVERRIDES
 
     got = _evaluate(tmp_path / "all", _files(), **ALL, org_ids={"primary": "00000000-0000-0000-0000-00000000000a"})["locals"]
     env = {**got["base_env"], **got["connector_env"]}
-    rendered = set(chart.env_of(chart.pod_specs(chart.render(*chart.CONNECTOR_ALL))["connector"]))
+    rendered = set(helm_render.env_of(helm_render.pod_specs(helm_render.render(*helm_render.CONNECTOR_ALL))["connector"]))
     assert set(env) ^ rendered == {"FORGD_POLICY_INLINE_GZ", "AWS_REGION"} | set(CHART_ONLY), \
         set(env) ^ rendered
     assert {n for n in env if n.startswith("FORGD_CONNECTOR_")} == {

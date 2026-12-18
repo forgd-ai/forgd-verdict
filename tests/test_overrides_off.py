@@ -214,7 +214,6 @@ async def test_on_every_service_reads_the_object(name, seeded, touched, tmp_path
         assert status == "ok"
 
 
-
 @pytest.fixture
 def overrides_log():
     """Every record the overrides logger emits. A handler on the logger itself,
@@ -258,6 +257,7 @@ async def test_without_the_control_identity_no_service_touches_the_object(
     assert len(warnings) == 1
     assert "dashboard.admins.enabled" in CONTROL_IDENTITY_OFF
     assert "dashboard_admins_enabled" in CONTROL_IDENTITY_OFF
+
 
 @pytest.mark.parametrize("off", OFF, ids=str)
 async def test_off_the_dashboard_never_touches_the_object(off, seeded, touched, tmp_path,

@@ -130,7 +130,6 @@ def test_a_denied_write_raises_store_forbidden(backend):  # noqa: F811
         store.put_audit(name, b"{}")
 
 
-
 # --- the store modules' pinned baseline ------------------------------------
 
 

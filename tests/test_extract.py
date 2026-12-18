@@ -168,7 +168,6 @@ def test_a_truncated_locator_built_from_a_secret_key_is_scrubbed(caplog):
     assert fields["locators"] == result.truncated
 
 
-
 # {"alg":"HS256","typ":"JWT"} . {"sub":"1234567890"} . sig -- three dot-joined
 # parts, so splitting the locator on "." first hid it from every detector.
 JWT = ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
@@ -205,7 +204,6 @@ def test_a_dotted_secret_key_is_scrubbed_from_truncated_and_finding_locators(cap
     for shown in (repr(warned[0].fields), repr(result.truncated), repr(result)):
         assert JWT not in shown and "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in shown
         assert "<redacted>" in shown
-
 
 
 def test_a_prefixed_dotted_secret_key_is_scrubbed(caplog):

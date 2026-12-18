@@ -16,8 +16,7 @@ import re
 
 import pytest
 import yaml
-from test_helm_admins import ADMINS, CONNECTOR
-from test_helm_chart import (
+from helm_render import (
     INTAKE,
     REPO,
     base_without,
@@ -29,6 +28,7 @@ from test_helm_chart import (
     render_gke,
     requires_helm,
 )
+from test_helm_admins import ADMINS, CONNECTOR
 
 from forgd_verdict.policy import ENV_OVERRIDES, SECRET_LIST_PATHS, SECRET_MAP_PATHS, SECRET_PATHS
 
@@ -395,7 +395,7 @@ def test_an_unrouted_signed_in_dashboard_has_no_ingress(extra):
 
 
 def test_gke_mode_drops_the_dashboard_path_when_unrouted():
-    from test_helm_chart import GKE_DASHBOARD_ON
+    from helm_render import GKE_DASHBOARD_ON
     assert _dashboard_routes(render_gke(*GKE_DASHBOARD_ON))
     assert not _dashboard_routes(render_gke(*GKE_DASHBOARD_ON, *UNROUTED))
 

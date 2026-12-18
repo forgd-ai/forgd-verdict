@@ -13,15 +13,8 @@ import re
 from pathlib import Path
 
 import pytest
+from helm_render import INTAKE, by_kind, render, render_error, render_error_without, requires_helm
 from test_helm_admins import CONNECTOR, OIDC
-from test_helm_chart import (
-    INTAKE,
-    by_kind,
-    render,
-    render_error,
-    render_error_without,
-    requires_helm,
-)
 
 pytestmark = requires_helm
 

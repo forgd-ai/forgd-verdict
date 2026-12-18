@@ -76,12 +76,12 @@ def test_intake_client_examples_are_agents_and_laptops_go_on_the_fleet():
 
 
 def test_an_otel_alias_renders_a_second_token_for_the_same_org():
-    import test_helm_chart
+    import helm_render
 
-    if test_helm_chart.helm is None:
+    if helm_render.helm is None:
         pytest.skip("helm is not installed")
     uuid = "00000000-0000-0000-0000-000000000000"
-    docs = test_helm_chart.render("--set", f"orgIds.primary-next={uuid}",
+    docs = helm_render.render("--set", f"orgIds.primary-next={uuid}",
                                   "--set", "secrets.otelTokens.primary-next=otok-next")
     [collector] = [d for d in docs if d.get("kind") == "Deployment"
                    and d["metadata"]["name"].endswith("-collector")]

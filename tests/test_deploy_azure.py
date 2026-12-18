@@ -192,7 +192,6 @@ def test_the_kubernetes_path_rolls_nothing_and_names_the_connector_check(sandbox
     assert "FORGD_CONNECTOR_URL=https://mcp.example.com/mcp scripts/verify_deployment.sh" in proc.stdout
 
 
-
 # -- the collector ----------------------------------------------------------------
 
 @pytest.mark.parametrize("empty", [True, False], ids=["empty", "unset"])
@@ -227,6 +226,7 @@ def test_a_missing_collector_app_names_the_opt_out(sandbox):
     assert _rolls(calls) == ["ca-verdict", "verify", "ca-dashboard"]
 
 # -- required inputs and the image name ----------------------------------------
+
 
 def test_the_printed_roll_names_the_root_policy_unless_told_otherwise(sandbox):
     proc, _ = _run(sandbox, AZURE_DEPLOY_TARGET="k8s")

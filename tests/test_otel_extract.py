@@ -27,6 +27,7 @@ _DETECTORS = __import__(
     "forgd_verdict.policy", fromlist=["load_policy"]
 ).load_policy("policy.yaml").build_detectors()
 
+
 def test_identity_attributes_are_never_scanned():
     """`user.email` rides on every event from every surface.
 

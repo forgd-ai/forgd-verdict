@@ -877,7 +877,6 @@ def test_a_refused_locator_is_logged_scrubbed(tmp_path, zebra, caplog):
     assert "<redacted>" in rec.fields["locator"]
 
 
-
 class _Unhashable:
     __hash__ = None  # type: ignore[assignment]
 

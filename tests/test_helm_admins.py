@@ -18,7 +18,7 @@ import subprocess
 import pytest
 import test_app_aca_admins as aca_admins
 import yaml
-from test_helm_chart import (
+from helm_render import (
     CHART,
     INTAKE,
     READER_ID,
@@ -35,7 +35,7 @@ from test_helm_chart import (
     render_gke,
     requires_helm,
 )
-from test_helm_chart import helm as helm_bin
+from helm_render import helm as helm_bin
 from test_helm_gke import render_error as gke_render_error
 
 pytestmark = requires_helm
@@ -277,7 +277,6 @@ def test_a_control_service_account_name_already_in_use_is_refused(name):
         "--set", f"serviceAccounts.control.name={name}",
     )
     assert "a service account of its own" in err, err
-
 
 
 # --- FORGD_OVERRIDES_ENABLED ------------------------------------------------

@@ -177,6 +177,7 @@ VARIANTS = [pytest.param(late, sender, id=f"{'late' if late else 'inline'}-{send
 # The counts stop growing at core._SCRUB_BUDGET_S, which a starved worker reaches.
 pytestmark = pytest.mark.serial
 
+
 @pytest.fixture(scope="module")
 def _memo():
     return {}

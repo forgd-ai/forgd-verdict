@@ -729,6 +729,7 @@ def test_the_sweep_would_actually_fail_on_a_missed_key():
     found = dict(re.findall(pattern, blob))
     assert found == {"ship_token": "SHIPBEARER", "token": "INTAKETOK"}
 
+
 def test_the_endpoint_is_configurable_from_the_environment_like_the_store_is():
     """`ship_store` had an override and `ship_endpoint` did not.
 

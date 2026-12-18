@@ -7,7 +7,7 @@ renders as it did before they existed."""
 from __future__ import annotations
 
 import pytest
-from test_helm_chart import REPO, env_of, helm, pod_specs, render, render_error
+from helm_render import REPO, env_of, helm, pod_specs, render, render_error
 
 requires_helm = pytest.mark.skipif(helm is None, reason="helm is not installed")
 

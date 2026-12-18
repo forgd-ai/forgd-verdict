@@ -14,8 +14,8 @@ import terraform_render
 import test_app_aca_admins as aca
 import test_app_cloudrun_admins as cloudrun
 import test_app_ecs_admins as ecs
+from helm_render import env_of, pod_specs, render, requires_helm
 from test_app_aca import requires_terraform
-from test_helm_chart import env_of, pod_specs, render, requires_helm
 from test_helm_env_ownership import EVERYTHING, SINK_POLICY
 
 # Variable name, or prefix ending in "_", -> the only roles it may reach.

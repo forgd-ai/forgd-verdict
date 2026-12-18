@@ -547,7 +547,6 @@ def test_a_writer_roles_list_that_always_names_intake_is_caught(tmp_path):
     assert len(writer_roles_problems(envs)) == len(envs)
 
 
-
 # --- the lockout verification's inputs, over the full rendering ---------------------
 
 EVIDENCE = ("FORGD_OVERRIDES_WRITER_IDENTITIES", "FORGD_OVERRIDES_STORAGE_ACCOUNT_ID")

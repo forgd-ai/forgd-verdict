@@ -480,7 +480,6 @@ def test_writer_only_credentials_get_a_clear_refusal(tmp_path, capsys, monkeypat
     assert "control identity" in err and "Traceback" not in err
 
 
-
 # A made-up org id, set only through the environment as policy.yaml does.
 ORG_ID = "00000000-0000-4000-8000-00000000c0de"
 ORG_SECTIONS = {
