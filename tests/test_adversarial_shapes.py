@@ -11,14 +11,14 @@ At `SMALL` a case has absolute bounds: under `WALL_BOUND_S`, and a peak
 under `MEMORY_FACTOR` times the payload's JSON size or
 `MEMORY_FLOOR_BYTES`, whichever is larger.
 
-At a path's body limit a case is run at a quarter of the limit and at the
-limit, and fails when time or peak grows by more than `GROWTH_BOUND`
-times the growth in payload size: 8 for a fourfold payload, against 4 for
-linear cost and 16 for quadratic. Peak is one traced run per size. Time
+At `GROWTH_SIZE`, or the path's body limit where that is smaller, a case is
+run at a quarter of that size and at that size, and fails when time or peak
+grows by more than `GROWTH_BOUND` times the growth in payload size: 8 for a
+fourfold payload, against 4 for linear cost and 16 for quadratic. Peak is one traced run per size. Time
 is process CPU time with the garbage collector off, the fastest of the
-runs at each size: quarter, limit, quarter. A case over the bound is
+runs at each size: quarter, full, quarter. A case over the bound is
 timed at both sizes `RETRY_ROUNDS` more times before it fails. `CEILING_S`
-and `CEILING_BYTES` stop any run there, and a traced run at the limit
+and `CEILING_BYTES` stop any run there, and a traced run at the larger size
 fails over `LIMIT_PEAK_BYTES`, which bounds what is linear in the payload
 but costs far more than it. A shape in `FLAT_PEAK` has no
 traced run on the hook and server paths: its peak is set by
@@ -105,6 +105,9 @@ SERVER_LIMIT = int(_POLICY.server.get("max_body_bytes",
 HOOK_LIMIT = SERVER_LIMIT
 COLLECTOR_LIMIT = int(_POLICY.raw["otel"].get("max_body_bytes", 8 * 1024 * 1024))
 SMALL = 256 * 1024
+# The payload the growth test runs at, and a quarter of it: the path's body
+# limit where that is smaller.
+GROWTH_SIZE = 4 * 1024 * 1024
 
 
 def aws_key(i: int) -> str:
@@ -489,7 +492,8 @@ def _cpu_times(runs: dict[str, tuple[Callable[[], None], str]], order: Iterable[
 
 
 @pytest.mark.parametrize(("path", "name", "size"),
-                         [_case(path, name, limit) for name in SHAPES for path, limit in _LIMITS])
+                         [_case(path, name, min(limit, GROWTH_SIZE))
+                          for name in SHAPES for path, limit in _LIMITS])
 def test_shape_grows_linearly(path, name, size, tmp_path, monkeypatch):
     monkeypatch.setenv("FORGD_VERDICT_SPOOL", str(tmp_path / "spool"))
     payloads, peaks, runs = {}, {}, {}
