@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from terraform_render import Refused, Renders
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "app-ecs"
@@ -879,79 +880,104 @@ def test_the_source_ranges_are_cidrs_and_fit_one_rule(harness, ranges):
     assert "at most 4 CIDRs" in _flat(out.stderr)
 
 
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = Renders("app-ecs", REQUIRED)
+
+
+def _refused(key: str, match: str) -> pytest.ExceptionInfo:
+    with pytest.raises(Refused, match=match) as raised:
+        RENDERED[key]
+    return raised
+
+
 # --- each OTel token needs its org's id --------------------------------------------
 
 ORG_EU = "00000000-0000-0000-0000-00000000000d"
 
 
-def _render_tokens(tmp_path, org_ids: dict) -> dict:
-    import terraform_render
-    return terraform_render.render_module(tmp_path, "app-ecs", {
-        **REQUIRED, "org_ids": org_ids, "otel_token_secret_arns": {"eu-west": ARN + "otel-eu-AbCdEf"}})
+def _tokens(org_ids: dict) -> str:
+    return RENDERED.add(org_ids=org_ids, otel_token_secret_arns={"eu-west": ARN + "otel-eu-AbCdEf"})
 
 
 @requires_terraform
-@pytest.mark.parametrize(("org_ids", "message"), [
-    ({}, r"otel_token_secret_arns\.eu-west has no non-empty org_ids entry"),
-    ({"primary": "00000000-0000-0000-0000-00000000000a"}, r"otel_token_secret_arns\.eu-west has no non-empty org_ids entry"),
-    ({"eu-west": ""}, r"org_ids\.eu-west is not an organization UUID"),
+@pytest.mark.parametrize(("key", "message"), [
+    (_tokens({}), r"otel_token_secret_arns\.eu-west has no non-empty org_ids entry"),
+    (_tokens({"primary": "00000000-0000-0000-0000-00000000000a"}),
+     r"otel_token_secret_arns\.eu-west has no non-empty org_ids entry"),
+    (_tokens({"eu-west": ""}), r"org_ids\.eu-west is not an organization UUID"),
 ], ids=["no-orgs", "another-org", "empty-id"])
-def test_a_token_without_an_org_id_is_refused(tmp_path, org_ids, message):
-    with pytest.raises(AssertionError, match=message):
-        _render_tokens(tmp_path, org_ids)
+def test_a_token_without_an_org_id_is_refused(key, message):
+    _refused(key, message)
+
+
+TOKEN_BY_ENV_NAME = _tokens({"EU_WEST": ORG_EU})
 
 
 @requires_terraform
-def test_a_token_matched_through_the_env_name_is_accepted(tmp_path):
-    rendered = _render_tokens(tmp_path, {"EU_WEST": ORG_EU})
+def test_a_token_matched_through_the_env_name_is_accepted():
+    rendered = RENDERED[TOKEN_BY_ENV_NAME]
     [container] = json.loads(rendered["aws_ecs_task_definition.collector"]["container_definitions"])
     assert "FORGD_OTEL_TOKEN_EU_WEST" in {s["name"] for s in container["secrets"]}
     assert {"name": "FORGD_ORG_ID_EU_WEST", "value": ORG_EU} in container["environment"]
 
 
 @requires_terraform
-@pytest.mark.parametrize("value", ["", "not-a-uuid-SENTINEL"], ids=["empty", "word"])
-def test_an_org_id_that_is_not_a_uuid_is_refused(tmp_path, value):
-    with pytest.raises(AssertionError, match=r"org_ids\.eu-west is not an organization UUID") as raised:
-        _render_tokens(tmp_path, {"eu-west": value})
+@pytest.mark.parametrize("key", [_tokens({"eu-west": v}) for v in ("", "not-a-uuid-SENTINEL")], ids=["empty", "word"])
+def test_an_org_id_that_is_not_a_uuid_is_refused(key):
+    raised = _refused(key, r"org_ids\.eu-west is not an organization UUID")
     assert "SENTINEL" not in str(raised.value)
 
 
 # --- the fleet's intake token ---------------------------------------------
 
 
-def _intake_secrets(tmp_path, **variables) -> dict:
-    import terraform_render
-    rendered = terraform_render.render_module(tmp_path, "app-ecs", {
-        **REQUIRED, "enable_intake": True, "intake_host": "intake.example.com", **variables})
+def _intake_app_secrets(rendered: dict) -> dict:
     [task] = rendered["aws_ecs_task_definition.intake"]
     containers = json.loads(task["container_definitions"])
     [app] = [c for c in containers if any(s["name"] == "FORGD_HASH_SALT" for s in c.get("secrets", []))]
     return {s["name"]: s["valueFrom"] for s in app["secrets"]}
 
 
+def _intake_secrets(tmp_path, **variables) -> dict:
+    """The intake container's secrets, rendered on their own with intake on."""
+    import terraform_render
+    return _intake_app_secrets(terraform_render.render_module(tmp_path, "app-ecs", {
+        **REQUIRED, "enable_intake": True, "intake_host": "intake.example.com", **variables}))
+
+
+def _intake(**variables) -> str:
+    return RENDERED.add(enable_intake=True, intake_host="intake.example.com", **variables)
+
+
+FLEET_AND_PREDECESSOR = _intake(intake_fleet_token_secret_arn=ARN + "fleet-AbCdEf",
+                                intake_fleet_token_previous_secret_arn=ARN + "fleet-old-AbCdEf",
+                                intake_token_secret_arns={"invoice-bot": ARN + "bot-AbCdEf"})
+
+
 @requires_terraform
-def test_the_fleet_token_and_its_predecessor_reach_the_intake(tmp_path):
-    secrets = _intake_secrets(
-        tmp_path, intake_fleet_token_secret_arn=ARN + "fleet-AbCdEf",
-        intake_fleet_token_previous_secret_arn=ARN + "fleet-old-AbCdEf",
-        intake_token_secret_arns={"invoice-bot": ARN + "bot-AbCdEf"})
+def test_the_fleet_token_and_its_predecessor_reach_the_intake():
+    secrets = _intake_app_secrets(RENDERED[FLEET_AND_PREDECESSOR])
     assert secrets["FORGD_INTAKE_FLEET_TOKEN"] == ARN + "fleet-AbCdEf"
     assert secrets["FORGD_INTAKE_FLEET_TOKEN_PREVIOUS"] == ARN + "fleet-old-AbCdEf"
     assert secrets["FORGD_INTAKE_TOKEN_INVOICE_BOT"] == ARN + "bot-AbCdEf"
 
 
+FLEET_ONLY = _intake(intake_fleet_token_secret_arn=ARN + "fleet-AbCdEf")
+
+
 @requires_terraform
-def test_without_a_previous_fleet_token_none_is_wired(tmp_path):
-    secrets = _intake_secrets(tmp_path, intake_fleet_token_secret_arn=ARN + "fleet-AbCdEf")
+def test_without_a_previous_fleet_token_none_is_wired():
+    secrets = _intake_app_secrets(RENDERED[FLEET_ONLY])
     assert "FORGD_INTAKE_FLEET_TOKEN" in secrets
     assert "FORGD_INTAKE_FLEET_TOKEN_PREVIOUS" not in secrets
 
 
+FLEET_NOT_AN_ARN = _intake(intake_fleet_token_secret_arn="fleet-token-value")
+
+
 @requires_terraform
-def test_a_fleet_token_that_is_not_an_arn_is_refused(tmp_path):
-    with pytest.raises(AssertionError, match="intake_fleet_token_secret_arn must be empty or"):
-        _intake_secrets(tmp_path, intake_fleet_token_secret_arn="fleet-token-value")
+def test_a_fleet_token_that_is_not_an_arn_is_refused():
+    _refused(FLEET_NOT_AN_ARN, "intake_fleet_token_secret_arn must be empty or")
 
 
 # --- per-org signing secrets, Compliance Access Keys and fleet tokens ------
@@ -968,16 +994,17 @@ def _task_secrets(rendered: dict, role: str) -> dict:
     return {s["name"]: s["valueFrom"] for s in app["secrets"]}
 
 
-def _render_org(tmp_path, **variables) -> dict:
-    import terraform_render
-    return terraform_render.render_module(tmp_path, "app-ecs", {
-        **REQUIRED, "org_ids": {**REQUIRED["org_ids"], "prod": PROD}, **variables})
+def _org(**variables) -> str:
+    return RENDERED.add(**{"org_ids": {**REQUIRED["org_ids"], "prod": PROD}, **variables})
+
+
+SIGNING_AND_PREVIOUS = _org(webhook_secret_arns={
+    "prod": {"current": ARN + "wh-prod-AbCdEf", "previous": ARN + "wh-prod-old-AbCdEf"}})
 
 
 @requires_terraform
-def test_each_org_gets_its_signing_secret_and_its_previous_one(tmp_path):
-    rendered = _render_org(tmp_path, webhook_secret_arns={
-        "prod": {"current": ARN + "wh-prod-AbCdEf", "previous": ARN + "wh-prod-old-AbCdEf"}})
+def test_each_org_gets_its_signing_secret_and_its_previous_one():
+    rendered = RENDERED[SIGNING_AND_PREVIOUS]
     secrets = _task_secrets(rendered, "verdict")
     assert secrets["WEBHOOK_SECRET_PROD"] == ARN + "wh-prod-AbCdEf"
     assert secrets["WEBHOOK_SECRET_PROD_PREVIOUS"] == ARN + "wh-prod-old-AbCdEf"
@@ -987,45 +1014,53 @@ def test_each_org_gets_its_signing_secret_and_its_previous_one(tmp_path):
     assert ARN + "wh-prod-old-AbCdEf" in json.dumps(policy)
 
 
+SIGNING_ONLY = _org(webhook_secret_arns={"prod": {"current": ARN + "wh-prod-AbCdEf"}})
+
+
 @requires_terraform
-def test_an_org_without_a_previous_secret_gets_no_previous_variable(tmp_path):
-    secrets = _task_secrets(_render_org(tmp_path, webhook_secret_arns={
-        "prod": {"current": ARN + "wh-prod-AbCdEf"}}), "verdict")
+def test_an_org_without_a_previous_secret_gets_no_previous_variable():
+    secrets = _task_secrets(RENDERED[SIGNING_ONLY], "verdict")
     assert "WEBHOOK_SECRET_PROD" in secrets and "WEBHOOK_SECRET_PROD_PREVIOUS" not in secrets
 
 
+EMPTY_SINGLE_SLOTS = _org(webhook_secret_arn="", compliance_key_secret_arn="",
+                          webhook_secret_arns={"prod": {"current": ARN + "wh-prod-AbCdEf"}},
+                          compliance_key_secret_arns={"prod": ARN + "ck-prod-AbCdEf"})
+
+
 @requires_terraform
-def test_with_per_org_secrets_the_single_slot_may_be_empty(tmp_path):
-    secrets = _task_secrets(_render_org(tmp_path, webhook_secret_arn="", compliance_key_secret_arn="",
-                                        webhook_secret_arns={"prod": {"current": ARN + "wh-prod-AbCdEf"}},
-                                        compliance_key_secret_arns={"prod": ARN + "ck-prod-AbCdEf"}),
-                            "verdict")
+def test_with_per_org_secrets_the_single_slot_may_be_empty():
+    secrets = _task_secrets(RENDERED[EMPTY_SINGLE_SLOTS], "verdict")
     assert "WEBHOOK_SECRET" not in secrets and "WEBHOOK_SECRET_PROD" in secrets
 
 
 @requires_terraform
-@pytest.mark.parametrize(("variables", "message"), [
-    ({"webhook_secret_arn": ""}, "webhook_secret_arn is empty and webhook_secret_arns names no org"),
-    ({"compliance_key_secret_arn": ""}, "compliance_key_secret_arn is empty and compliance_key_secret_arns names no org"),
+@pytest.mark.parametrize(("key", "message"), [
+    (_org(webhook_secret_arn=""), "webhook_secret_arn is empty and webhook_secret_arns names no org"),
+    (_org(compliance_key_secret_arn=""),
+     "compliance_key_secret_arn is empty and compliance_key_secret_arns names no org"),
 ], ids=["webhook", "compliance"])
-def test_with_no_per_org_secret_the_single_slot_is_required(tmp_path, variables, message):
-    with pytest.raises(AssertionError, match=message):
-        _render_org(tmp_path, **variables)
+def test_with_no_per_org_secret_the_single_slot_is_required(key, message):
+    _refused(key, message)
+
+
+COMPLIANCE_KEY = _org(compliance_key_secret_arns={"prod": ARN + "ck-prod-AbCdEf"})
 
 
 @requires_terraform
-def test_each_org_gets_its_compliance_key_and_no_previous(tmp_path):
-    secrets = _task_secrets(_render_org(tmp_path, compliance_key_secret_arns={"prod": ARN + "ck-prod-AbCdEf"}),
-                            "ingest")
+def test_each_org_gets_its_compliance_key_and_no_previous():
+    secrets = _task_secrets(RENDERED[COMPLIANCE_KEY], "ingest")
     assert secrets["ANTHROPIC_COMPLIANCE_ACCESS_KEY_PROD"] == ARN + "ck-prod-AbCdEf"
     assert not any(n.endswith("_PREVIOUS") for n in secrets if n.startswith("ANTHROPIC_"))
 
 
+ORG_FLEET = _intake(org_ids={**REQUIRED["org_ids"], "prod": PROD}, intake_fleet_token_secret_arns={"prod": {
+    "current": ARN + "fleet-prod-AbCdEf", "previous": ARN + "fleet-prod-old-AbCdEf"}})
+
+
 @requires_terraform
-def test_each_org_fleet_gets_its_token_and_its_previous_one(tmp_path):
-    secrets = _intake_secrets(tmp_path, org_ids={**REQUIRED["org_ids"], "prod": PROD},
-                              intake_fleet_token_secret_arns={"prod": {
-                                  "current": ARN + "fleet-prod-AbCdEf", "previous": ARN + "fleet-prod-old-AbCdEf"}})
+def test_each_org_fleet_gets_its_token_and_its_previous_one():
+    secrets = _intake_app_secrets(RENDERED[ORG_FLEET])
     assert secrets["FORGD_INTAKE_FLEET_TOKEN_PROD"] == ARN + "fleet-prod-AbCdEf"
     assert secrets["FORGD_INTAKE_FLEET_TOKEN_PROD_PREVIOUS"] == ARN + "fleet-prod-old-AbCdEf"
 
@@ -1044,29 +1079,32 @@ def _with_org_map(variable: str, *names: str, ids: dict | None = None) -> dict:
             variable: {n: ORG_MAPS[variable](n.replace("_", "-")) for n in names}}
 
 
-@requires_terraform
-@pytest.mark.parametrize("variable", ORG_MAPS)
-def test_a_per_org_secret_for_a_name_not_in_org_ids_is_refused(tmp_path, variable):
-    with pytest.raises(AssertionError, match=rf"{variable}\.eu has no org_ids entry"):
-        _render_org(tmp_path, **_with_org_map(variable, "eu", ids={}))
-
-
-@requires_terraform
-@pytest.mark.parametrize("variable", ["webhook_secret_arns", "intake_fleet_token_secret_arns"])
-def test_an_org_named_previous_collides_with_the_single_slot(tmp_path, variable):
-    with pytest.raises(AssertionError, match=r"collides.*_PREVIOUS"):
-        _render_org(tmp_path, **_with_org_map(variable, "previous"))
-
-
-@requires_terraform
-@pytest.mark.parametrize("variable", ["webhook_secret_arns", "intake_fleet_token_secret_arns"])
-def test_an_org_and_its_previous_name_collide(tmp_path, variable):
-    with pytest.raises(AssertionError, match=r"collides.*_A_PREVIOUS"):
-        _render_org(tmp_path, **_with_org_map(variable, "a", "a-previous"))
+PAIRED = ["webhook_secret_arns", "intake_fleet_token_secret_arns"]
+UNKNOWN_NAME = {v: _org(**_with_org_map(v, "eu", ids={})) for v in ORG_MAPS}
+NAMED_PREVIOUS = {v: _org(**_with_org_map(v, "previous")) for v in PAIRED}
+NAME_AND_ITS_PREVIOUS = {v: _org(**_with_org_map(v, "a", "a-previous")) for v in PAIRED}
+TWO_SPELLINGS = {v: _org(**_with_org_map(v, "a-b", "a_b", ids={"a-b": PROD})) for v in ORG_MAPS}
 
 
 @requires_terraform
 @pytest.mark.parametrize("variable", ORG_MAPS)
-def test_two_names_for_one_variable_collide(tmp_path, variable):
-    with pytest.raises(AssertionError, match=r"Two .* keys map to the same|collides.*_A_B"):
-        _render_org(tmp_path, **_with_org_map(variable, "a-b", "a_b", ids={"a-b": PROD}))
+def test_a_per_org_secret_for_a_name_not_in_org_ids_is_refused(variable):
+    _refused(UNKNOWN_NAME[variable], rf"{variable}\.eu has no org_ids entry")
+
+
+@requires_terraform
+@pytest.mark.parametrize("variable", PAIRED)
+def test_an_org_named_previous_collides_with_the_single_slot(variable):
+    _refused(NAMED_PREVIOUS[variable], r"collides.*_PREVIOUS")
+
+
+@requires_terraform
+@pytest.mark.parametrize("variable", PAIRED)
+def test_an_org_and_its_previous_name_collide(variable):
+    _refused(NAME_AND_ITS_PREVIOUS[variable], r"collides.*_A_PREVIOUS")
+
+
+@requires_terraform
+@pytest.mark.parametrize("variable", ORG_MAPS)
+def test_two_names_for_one_variable_collide(variable):
+    _refused(TWO_SPELLINGS[variable], r"Two .* keys map to the same|collides.*_A_B")

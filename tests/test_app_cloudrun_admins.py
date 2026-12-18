@@ -42,15 +42,16 @@ from test_app_cloudrun import ON as SERVICES_ON
 from forgd_verdict.overrides_signing import encode
 
 
-def _public_key() -> str:
-    """A made-up Ed25519 public key, as FORGD_OVERRIDES_VERIFY_KEY lists one."""
-    raw = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    return encode(raw)
+def _public_key(seed: int) -> str:
+    """A made-up Ed25519 public key, as FORGD_OVERRIDES_VERIFY_KEY lists one,
+    the same on every import so each xdist worker renders the same cases."""
+    private = Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+    return encode(private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
 
 
 FORM_KEY = SECRET + "form-key"
 SIGNING_KEY = SECRET + "overrides-signing-key"
-VERIFY_KEYS = [_public_key(), _public_key()]
+VERIFY_KEYS = [_public_key(1), _public_key(2)]
 ON = {"dashboard_admins_enabled": True, "dashboard_form_key_secret_id": FORM_KEY,
       "overrides_writer_lockout": True, "dashboard_signing_key_secret_id": SIGNING_KEY,
       "overrides_verify_keys": VERIFY_KEYS}
@@ -394,6 +395,8 @@ WRITER_ROLES = "FORGD_OVERRIDES_WRITER_ROLES"
 RENDER = {**REQUIRED, **SERVICES_ON, "enable_intake": True,
           "intake_token_secret_ids": {"dev": SECRET + "intake"}}
 NO_INTAKE = {**REQUIRED, **SERVICES_ON, "enable_intake": False}
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = terraform_render.Renders("app-cloudrun")
 
 
 def _locals() -> dict[str, str]:
@@ -428,10 +431,21 @@ def test_every_container_takes_overrides_enabled_from_base_env():
         assert any(f.startswith("merge(local.base_env") for f in for_eaches), (name, for_eaches)
 
 
+FULL_MODULE_ON = RENDERED.add(**RENDER, **ON)
+
+
 @requires_terraform
-def test_on_the_full_module_is_refused_at_plan(tmp_path):
+def test_on_the_full_module_is_refused_at_plan():
     with pytest.raises(AssertionError, match="signs in through IAP"):
-        terraform_render.render_module(tmp_path, "app-cloudrun", {**RENDER, **ON})
+        RENDERED[FULL_MODULE_ON]
+
+
+def _left_set(left_set: bool) -> dict:
+    return {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"} if left_set else {}
+
+
+OFF = {(intake, left_set): RENDERED.add(**(RENDER if intake else NO_INTAKE), **_left_set(left_set))
+       for intake in (True, False) for left_set in (False, True)}
 
 
 @requires_terraform
@@ -445,9 +459,9 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_
     FORGD_OVERRIDES_VERIFY_KEY or FORGD_OVERRIDES_SIGNING_KEY whatever
     dashboard_admins_enabled says."""
     variables = RENDER if intake else NO_INTAKE
-    current = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"} if left_set else {}
+    current = _left_set(left_set)
     assert terraform_render.off_versus_baseline(tmp_path, "app-cloudrun", variables, current) == []
-    rendered = terraform_render.render_module(tmp_path / "off", "app-cloudrun", {**variables, **current})
+    rendered = RENDERED[OFF[intake, left_set]]
     for name in (ENABLED, WRITER_ROLES, SIGNING, VERIFY, SIGNING_KEY, *VERIFY_KEYS):
         assert name not in json.dumps(rendered), name
 

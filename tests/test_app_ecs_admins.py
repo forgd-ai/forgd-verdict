@@ -44,8 +44,9 @@ from forgd_verdict.overrides_signing import encode
 CONTROL = "arn:aws:iam::123456789012:role/control"
 FORM_KEY = ARN + "form-key-AbCdEf"
 SIGNING_KEY = ARN + "signing-key-AbCdEf"
-# Two made-up public keys, generated each run.
-VERIFY_KEYS = [encode(Ed25519PrivateKey.generate().public_key().public_bytes_raw()) for _ in range(2)]
+# Two made-up public keys, from fixed seeds.
+VERIFY_KEYS = [encode(Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32).public_key().public_bytes_raw())
+               for seed in (1, 2)]
 ON = {"dashboard_admins_enabled": True, "control_role_arn": CONTROL, "dashboard_form_key_secret_arn": FORM_KEY,
       "dashboard_signing_key_secret_arn": SIGNING_KEY, "overrides_verify_keys": VERIFY_KEYS,
       "overrides_writer_lockout": True, "overrides_writer_identities": [REQUIRED["writer_role_arn"]]}
@@ -402,6 +403,12 @@ WRITER_ROLES = "FORGD_OVERRIDES_WRITER_ROLES"
 RENDER = {**REQUIRED, **CONNECTOR_ON, "enable_intake": True, "intake_host": "intake.example.com",
           "intake_token_secret_arns": {"dev": ARN + "intake-AbCdEf"}}
 NO_INTAKE = {**REQUIRED, **CONNECTOR_ON, "enable_intake": False}
+# The admin settings set but dashboard_admins_enabled not.
+LEFT_SET = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"}
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = terraform_render.Renders("app-ecs")
+ALL_ON = RENDERED.add(**RENDER, **ON)
+OFF_LEFT_SET = RENDERED.add(**RENDER, **LEFT_SET)
 
 
 def _containers(rendered: dict) -> dict[str, dict]:
@@ -426,13 +433,17 @@ def _containers(rendered: dict) -> dict[str, dict]:
 
 
 @requires_terraform
-def test_on_every_container_has_overrides_enabled(tmp_path):
+def test_on_every_container_has_overrides_enabled():
     """Mutation: drop overrides_env from base_env, or from one task's environment."""
-    containers = _containers(terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **ON}))
+    containers = _containers(RENDERED[ALL_ON])
     assert len(containers) >= 6, sorted(containers)
     for name, c in containers.items():
         env = [e for e in c.get("environment", []) if e["name"] == ENABLED]
         assert env == [{"name": ENABLED, "value": "true"}], name
+
+
+OFF = {(intake, left_set): RENDERED.add(**(RENDER if intake else NO_INTAKE), **(LEFT_SET if left_set else {}))
+       for intake in (True, False) for left_set in (False, True)}
 
 
 @requires_terraform
@@ -445,9 +456,9 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
     variables = RENDER if intake else NO_INTAKE
-    current = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"} if left_set else {}
+    current = LEFT_SET if left_set else {}
     assert terraform_render.off_versus_baseline(tmp_path, "app-ecs", variables, current) == []
-    rendered = terraform_render.render_module(tmp_path / "off", "app-ecs", {**variables, **current})
+    rendered = RENDERED[OFF[intake, left_set]]
     assert _containers(rendered)
     assert ENABLED not in json.dumps(rendered)
     assert WRITER_ROLES not in json.dumps(rendered)
@@ -478,10 +489,10 @@ def _secret_reads(policy: dict) -> set[str]:
 
 
 @requires_terraform
-def test_on_only_the_dashboard_holds_the_signing_key_and_its_execution_role_reads_it(tmp_path):
+def test_on_only_the_dashboard_holds_the_signing_key_and_its_execution_role_reads_it():
     """Mutation: drop FORGD_OVERRIDES_SIGNING_KEY from dashboard_secrets, point
     it at another ARN, or give it to another role."""
-    rendered = terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **ON})
+    rendered = RENDERED[ALL_ON]
     containers = _containers(rendered)
     holders = {n: [s["valueFrom"] for s in c.get("secrets", []) if s["name"] == SIGNING]
                for n, c in containers.items()}
@@ -500,10 +511,10 @@ def test_on_only_the_dashboard_holds_the_signing_key_and_its_execution_role_read
 
 
 @requires_terraform
-def test_on_every_container_has_the_verify_keys(tmp_path):
+def test_on_every_container_has_the_verify_keys():
     """Mutation: drop FORGD_OVERRIDES_VERIFY_KEY from overrides_env, or join
     the keys with anything but a comma."""
-    envs = _envs(terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **ON}))
+    envs = _envs(RENDERED[ALL_ON])
     assert {n.split(".")[1] for n in envs} >= {
         "verdict", "collector", "intake", "ingest", "dashboard", "connector"}, sorted(envs)
     for name, env in envs.items():
@@ -511,9 +522,8 @@ def test_on_every_container_has_the_verify_keys(tmp_path):
 
 
 @requires_terraform
-def test_off_no_resource_has_a_signing_key_or_a_verify_key(tmp_path):
-    current = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"}
-    rendered = json.dumps(terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **current}))
+def test_off_no_resource_has_a_signing_key_or_a_verify_key():
+    rendered = json.dumps(RENDERED[OFF_LEFT_SET])
     for absent in (SIGNING, VERIFY, SIGNING_KEY, *VERIFY_KEYS):
         assert absent not in rendered, absent
 
@@ -526,18 +536,18 @@ def _envs(rendered: dict) -> dict[str, dict[str, str]]:
 
 
 @requires_terraform
-@pytest.mark.parametrize("variables,roles", [
-    (RENDER, "verdict"),
-    (NO_INTAKE, "verdict"),
+@pytest.mark.parametrize("variables,key,roles", [
+    (RENDER, ALL_ON, "verdict"),
+    (NO_INTAKE, RENDERED.add(**NO_INTAKE, **ON), "verdict"),
 ], ids=["intake", "no-intake"])
-def test_on_every_container_has_the_writer_roles_the_module_deploys(tmp_path, variables, roles):
+def test_on_every_container_has_the_writer_roles_the_module_deploys(variables, key, roles):
     """ECS always runs verdict, collector and ingest, and intake with
     enable_intake, all as the one writer role: only verdict is listed, and
     ingest never is.
 
     Mutation: list a role the module does not deploy, or ingest beside a
     long-running role on the same identity."""
-    envs = _envs(terraform_render.render_module(tmp_path, "app-ecs", {**variables, **ON}))
+    envs = _envs(RENDERED[key])
     assert len(envs) >= 5, sorted(envs)
     assert ("intake" in {e["FORGD_ROLE"] for e in envs.values()}) == variables["enable_intake"]
     assert aca_admins.writer_roles_problems(envs) == []
@@ -576,10 +586,10 @@ def test_each_writer_task_runs_as_its_writer_identity():
 
 
 @requires_terraform
-def test_on_only_the_dashboard_gets_the_writer_identities(tmp_path):
+def test_on_only_the_dashboard_gets_the_writer_identities():
     """Mutation: give every role the variable, or render a list other than
     the store output's."""
-    envs = _envs(terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **ON}))
+    envs = _envs(RENDERED[ALL_ON])
     found = {n: e.get("FORGD_OVERRIDES_WRITER_IDENTITIES") for n, e in envs.items()}
     assert {n: v for n, v in found.items() if v is not None} == {
         n: REQUIRED["writer_role_arn"] for n in found if n.startswith("aws_ecs_task_definition.dashboard")}, found
@@ -587,7 +597,6 @@ def test_on_only_the_dashboard_gets_the_writer_identities(tmp_path):
 
 
 @requires_terraform
-def test_off_no_container_gets_the_writer_identities(tmp_path):
-    current = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"}
-    rendered = terraform_render.render_module(tmp_path, "app-ecs", {**RENDER, **current})
+def test_off_no_container_gets_the_writer_identities():
+    rendered = RENDERED[OFF_LEFT_SET]
     assert "FORGD_OVERRIDES_WRITER_IDENTITIES" not in json.dumps(rendered)

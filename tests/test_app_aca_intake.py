@@ -9,6 +9,7 @@ import json
 
 import pytest
 import terraform_render
+from terraform_render import Refused, Renders
 from test_app_aca import requires_terraform
 from test_app_aca_admins import RENDER
 
@@ -17,8 +18,8 @@ FLEET = "f" * 32
 INTAKE = {"enable_intake": True, "intake_fleet_token": FLEET}
 
 
-def _render(tmp_path, **variables) -> dict:
-    return terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **variables})
+# Every rendering a test below reads, refusals included, in one `terraform test`.
+RENDERED = Renders("app-aca", RENDER)
 
 
 def _intake(rendered: dict) -> tuple[dict, dict, dict]:
@@ -35,16 +36,20 @@ def _secret_of(env: dict, secrets: dict, name: str) -> str:
     return secrets[env[name]["secret_name"]]
 
 
+DEFAULT = RENDERED.add()
+WITH_INTAKE = RENDERED.add(**INTAKE)
+
+
 @requires_terraform
-def test_the_intake_is_off_by_default(tmp_path):
-    rendered = _render(tmp_path)
+def test_the_intake_is_off_by_default():
+    rendered = RENDERED[DEFAULT]
     assert not [k for k in rendered if k.startswith("azurerm_container_app.intake")
                 and rendered[k] not in ([], None, {})]
 
 
 @requires_terraform
-def test_the_intake_serves_8200_externally_with_no_sign_in(tmp_path):
-    rendered = _render(tmp_path, **INTAKE)
+def test_the_intake_serves_8200_externally_with_no_sign_in():
+    rendered = RENDERED[WITH_INTAKE]
     app, env, _ = _intake(rendered)
     [ingress] = app["ingress"]
     assert ingress["external_enabled"] is True and ingress["target_port"] == 8200
@@ -58,40 +63,50 @@ def test_the_intake_serves_8200_externally_with_no_sign_in(tmp_path):
     assert not auth, auth
 
 
+FLEET_PREVIOUS = RENDERED.add(**INTAKE, intake_fleet_token_previous=FLEET + "old")
+
+
 @requires_terraform
-def test_the_fleet_token_and_its_previous_reach_the_intake(tmp_path):
-    _, env, secrets = _intake(_render(tmp_path, **INTAKE, intake_fleet_token_previous=FLEET + "old"))
+def test_the_fleet_token_and_its_previous_reach_the_intake():
+    _, env, secrets = _intake(RENDERED[FLEET_PREVIOUS])
     assert _secret_of(env, secrets, "FORGD_INTAKE_FLEET_TOKEN") == FLEET
     assert _secret_of(env, secrets, "FORGD_INTAKE_FLEET_TOKEN_PREVIOUS") == FLEET + "old"
 
 
 @requires_terraform
-def test_an_unset_previous_fleet_token_sets_no_variable(tmp_path):
-    _, env, _ = _intake(_render(tmp_path, **INTAKE))
+def test_an_unset_previous_fleet_token_sets_no_variable():
+    _, env, _ = _intake(RENDERED[WITH_INTAKE])
     assert "FORGD_INTAKE_FLEET_TOKEN_PREVIOUS" not in env
 
 
+ORG_FLEET = RENDERED.add(enable_intake=True, org_ids={"primary": PROD, "prod": PROD},
+                         intake_fleet_tokens={"prod": {"current": "p" * 32, "previous": "o" * 32}})
+
+
 @requires_terraform
-def test_each_org_fleet_gets_its_token_and_its_previous_one(tmp_path):
-    _, env, secrets = _intake(_render(tmp_path, enable_intake=True,
-                                      org_ids={"primary": PROD, "prod": PROD},
-                                      intake_fleet_tokens={"prod": {"current": "p" * 32, "previous": "o" * 32}}))
+def test_each_org_fleet_gets_its_token_and_its_previous_one():
+    _, env, secrets = _intake(RENDERED[ORG_FLEET])
     assert _secret_of(env, secrets, "FORGD_INTAKE_FLEET_TOKEN_PROD") == "p" * 32
     assert _secret_of(env, secrets, "FORGD_INTAKE_FLEET_TOKEN_PROD_PREVIOUS") == "o" * 32
     assert "FORGD_INTAKE_FLEET_TOKEN" not in env
 
 
+CLIENT_TOKEN = RENDERED.add(enable_intake=True, intake_tokens={"invoice-bot": "b" * 32})
+
+
 @requires_terraform
-def test_each_client_gets_its_token(tmp_path):
-    _, env, secrets = _intake(_render(tmp_path, enable_intake=True,
-                                      intake_tokens={"invoice-bot": "b" * 32}))
+def test_each_client_gets_its_token():
+    _, env, secrets = _intake(RENDERED[CLIENT_TOKEN])
     assert _secret_of(env, secrets, "FORGD_INTAKE_TOKEN_INVOICE_BOT") == "b" * 32
 
 
+NO_TOKEN = RENDERED.add(enable_intake=True)
+
+
 @requires_terraform
-def test_an_intake_with_no_token_is_refused(tmp_path):
-    with pytest.raises(AssertionError, match="enable_intake with no intake_fleet_token"):
-        _render(tmp_path, enable_intake=True)
+def test_an_intake_with_no_token_is_refused():
+    with pytest.raises(Refused, match="enable_intake with no intake_fleet_token"):
+        RENDERED[NO_TOKEN]
 
 
 def _fleet_map(*names: str, ids: dict | None = None) -> dict:
@@ -101,18 +116,18 @@ def _fleet_map(*names: str, ids: dict | None = None) -> dict:
 
 
 @requires_terraform
-@pytest.mark.parametrize(("names", "ids", "match"), [
+@pytest.mark.parametrize(("key", "match"), [(RENDERED.add(**_fleet_map(*names, ids=ids)), match) for names, ids, match in [
     (("eu",), {}, r"intake_fleet_tokens\.eu has no org_ids entry"),
     (("previous",), None, r"collides.*_PREVIOUS"),
     (("a", "a-previous"), None, r"collides.*_A_PREVIOUS"),
     (("a-b", "a_b"), {"a-b": PROD}, r"Two .* keys map to the same|collides.*_A_B"),
-], ids=["not-an-org", "previous", "a-previous", "a-b-a_b"])
-def test_a_per_org_fleet_token_that_would_not_wire_up_is_refused(tmp_path, names, ids, match):
-    with pytest.raises(AssertionError, match=match):
-        _render(tmp_path, **_fleet_map(*names, ids=ids))
+]], ids=["not-an-org", "previous", "a-previous", "a-b-a_b"])
+def test_a_per_org_fleet_token_that_would_not_wire_up_is_refused(key, match):
+    with pytest.raises(Refused, match=match):
+        RENDERED[key]
 
 
 @requires_terraform
-def test_the_intake_url_is_an_output(tmp_path):
+def test_the_intake_url_is_an_output():
     outputs = (terraform_render.module("app-aca") / "outputs.tf").read_text(encoding="utf-8")
     assert 'output "intake_url"' in outputs and "var.enable_intake ?" in outputs

@@ -604,28 +604,36 @@ def azure_problems(rendered: dict, lock: bool = True, control: bool = True) -> l
 
 
 ON = {**AZURE, "control_enabled": True}
+# Every full rendering a test below reads, in one `terraform test`.
+RENDERED = terraform_render.Renders("store-azure", AZURE)
+WITH_CONTROL = RENDERED.add(control_enabled=True)
 
 
 @requires_terraform
-def test_on_every_assignment_holds_a_custom_role_and_the_account_is_locked(tmp_path):
-    rendered = terraform_render.render_module(tmp_path, "store-azure", ON)
+def test_on_every_assignment_holds_a_custom_role_and_the_account_is_locked():
+    rendered = RENDERED[WITH_CONTROL]
     assert azure_problems(rendered) == []
 
 
+LOCK_OPTED_OUT = RENDERED.add(control_enabled=True, storage_account_delete_lock=False)
+
+
 @requires_terraform
-def test_the_lock_is_on_by_default_and_can_be_opted_out_of(tmp_path):
+def test_the_lock_is_on_by_default_and_can_be_opted_out_of():
     body = [i for k, labels, i in _blocks(VARIABLES.read_text()) if k == "variable"
             and labels == ["storage_account_delete_lock"]][0]
     assert _attr(body, "default") == "true"
-    rendered = terraform_render.render_module(tmp_path, "store-azure",
-                                              {**ON, "storage_account_delete_lock": False})
+    rendered = RENDERED[LOCK_OPTED_OUT]
     assert azure_problems(rendered, lock=False) == []
 
 
+OFF = {"default": RENDERED.add(), "lock-left-on": RENDERED.add(storage_account_delete_lock=True)}
+
+
 @requires_terraform
-@pytest.mark.parametrize("current", [{}, {"storage_account_delete_lock": True}], ids=["default", "lock-left-on"])
-def test_off_the_built_in_roles_are_assigned_and_there_is_no_lock(tmp_path, current):
-    rendered = terraform_render.render_module(tmp_path, "store-azure", {**AZURE, **current})
+@pytest.mark.parametrize("current", ["default", "lock-left-on"])
+def test_off_the_built_in_roles_are_assigned_and_there_is_no_lock(current):
+    rendered = RENDERED[OFF[current]]
     assert azure_problems(rendered, lock=False, control=False) == []
 
 
@@ -781,10 +789,10 @@ def test_the_swap_creates_each_assignment_before_it_destroys_the_one_it_replaces
 
 
 @requires_terraform
-def test_off_the_assignments_keep_their_baseline_addresses(tmp_path):
+def test_off_the_assignments_keep_their_baseline_addresses():
     """Off, the two assignments render at the pinned baseline's addresses,
     as single instances, so an existing store moves nothing."""
-    rendered = terraform_render.render_module(tmp_path, "store-azure", AZURE)
+    rendered = RENDERED[OFF["default"]]
     for name, role in BUILT_IN.items():
         value = rendered[f"azurerm_role_assignment.{name}"]
         assert isinstance(value, dict) and value["role_definition_name"] == role.strip('"'), name
