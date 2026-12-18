@@ -154,9 +154,10 @@ def render_many(tmp: Path, cases: list[tuple[Path, dict]], *, providers: list[st
 
 
 def _run_tests(tmp: Path, n: int, init_args: list[str] = ()) -> list[dict | Refused]:
-    """`terraform test` in `tmp`, whose runs `case0`..`case<n-1>` each fail one
-    assertion whose message is a JSON value: per run, that value, or a
-    Refused holding the run's errors."""
+    """`terraform test` in `tmp`, whose runs `case0`..`case<n-1>` each fail
+    assertions whose messages are JSON objects: per run, those objects
+    merged, or a Refused holding the run's errors. A message that reads an
+    unknown value comes back empty and adds nothing."""
     init = subprocess.run([terraform, f"-chdir={tmp}", "init", "-input=false", "-no-color", *init_args],
                           capture_output=True, text=True, timeout=300)
     assert init.returncode == 0, init.stderr
@@ -169,8 +170,8 @@ def _run_tests(tmp: Path, n: int, init_args: list[str] = ()) -> list[dict | Refu
         except ValueError:
             continue
         diag = event.get("diagnostic") or {}
-        if diag.get("summary") == "Test assertion failed" and diag.get("detail"):
-            rendered[event.get("@testrun")] = json.loads(diag["detail"])
+        if diag.get("summary") == "Test assertion failed":
+            rendered.setdefault(event.get("@testrun"), {}).update(json.loads(diag.get("detail") or "{}"))
         elif diag.get("severity") == "error":
             errors.setdefault(event.get("@testrun"), []).append(f"{diag.get('summary')}: {diag.get('detail')}")
     tail = [run.stdout[-4000:] + run.stderr[-4000:]]
@@ -182,11 +183,14 @@ def _run_tests(tmp: Path, n: int, init_args: list[str] = ()) -> list[dict | Refu
 OUTPUT = re.compile(r'^output "(\w+)"', re.M)
 
 
-def evaluate_many(tmp: Path, cases: list[tuple[dict[str, str], dict]]) -> list[dict | Refused]:
+def evaluate_many(tmp: Path, cases: list[tuple[dict[str, str], dict]], command: str = "apply") -> list[dict | Refused]:
     """Each (files, variables) in `cases`, a module of .tf files by name that
     needs no provider and the variables to give it, applied in one
-    `terraform test`: its outputs by name, sensitive ones included, or for a
-    case terraform refuses, a Refused holding its errors."""
+    `terraform test` (or only planned, with `command="plan"`): its outputs
+    by name, sensitive ones included, or for a case terraform refuses, a
+    Refused holding its errors. Each output has an assertion of its own, so
+    under plan one whose value is unknown is left out and the rest come
+    back."""
     if tmp.exists():
         shutil.rmtree(tmp)
     (tmp / "tests").mkdir(parents=True)
@@ -200,22 +204,22 @@ def evaluate_many(tmp: Path, cases: list[tuple[dict[str, str], dict]]) -> list[d
         (case / "render.tf").write_text(
             'variable "render_never" {\n  type    = string\n  default = "never"\n}\n', encoding="utf-8")
         outputs = [o for text in files.values() for o in OUTPUT.findall(text)]
-        runs.append(f'run "case{i}" {{\n  command   = apply\n  parallel  = true\n  state_key = "case{i}"\n'
+        dumps = [f'{{ "{o}" = output.{o} }}' for o in outputs] or ["{}"]
+        runs.append(f'run "case{i}" {{\n  command   = {command}\n  parallel  = true\n  state_key = "case{i}"\n'
                     f'  module {{\n    source = "./case{i}"\n  }}\n  variables {{\n'
-                    + "".join(f"    {k} = {_hcl(v)}\n" for k, v in variables.items())
-                    + "  }\n  assert {\n"
-                    '    condition     = var.render_never == "fails"\n'
-                    "    error_message = nonsensitive(sensitive(jsonencode({\n"
-                    + "".join(f'      "{o}" = output.{o}\n' for o in outputs)
-                    + "    })))\n  }\n}\n")
+                    + "".join(f"    {k} = {_hcl(v)}\n" for k, v in variables.items()) + "  }\n"
+                    + "".join('  assert {\n    condition     = var.render_never == "fails"\n'
+                              f"    error_message = nonsensitive(sensitive(jsonencode({d})))\n  }}\n"
+                              for d in dumps)
+                    + "}\n")
     (tmp / "tests" / "evaluate.tftest.hcl").write_text("".join(runs), encoding="utf-8")
     return _run_tests(tmp, len(cases))
 
 
-def evaluate(tmp: Path, files: dict[str, str], variables: dict) -> dict:
+def evaluate(tmp: Path, files: dict[str, str], variables: dict, command: str = "apply") -> dict:
     """`files` applied once with `variables`: its outputs by name. Raises
     Refused with terraform's errors when it refuses them."""
-    [got] = evaluate_many(tmp, [(files, variables)])
+    [got] = evaluate_many(tmp, [(files, variables)], command)
     return _or_raise(got)
 
 
@@ -367,7 +371,16 @@ class Renders(Batch):
 class Evaluations(Batch):
     """Provider-free cases, each a dict of .tf files by name and the
     variables to apply them with, evaluated together in one `terraform
-    test`; reading a key gives that case's outputs by name."""
+    test`; reading a key gives that case's outputs by name. With
+    `command="plan"` the cases are planned and not applied, so a
+    precondition terraform defers to apply does not run."""
+
+    def __init__(self, name: str, command: str = "apply"):
+        super().__init__(name)
+        self.command = command
+
+    def _fingerprint(self) -> object:
+        return self.command
 
     def add(self, files: dict[str, str], **variables) -> str:
         """The key of `files` applied with `variables`."""
@@ -375,7 +388,7 @@ class Evaluations(Batch):
 
     def _compute(self, tmp: Path) -> dict:
         return {k: {"refused": str(r)} if isinstance(r, Refused) else {"got": r}
-                for k, r in zip(self.cases, evaluate_many(tmp, list(self.cases.values())), strict=True)}
+                for k, r in zip(self.cases, evaluate_many(tmp, list(self.cases.values()), self.command), strict=True)}
 
 
 def _empty(value) -> bool:
