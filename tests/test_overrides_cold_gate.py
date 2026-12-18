@@ -240,7 +240,7 @@ async def test_a_warm_intake_keeps_scanning_on_its_last_known_good(tmp_path, dam
 
 
 def _collector(store):
-    from test_otel_collector import make_policy as otel_policy
+    from otel_collector_fixtures import make_policy as otel_policy
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.policy import Policy
@@ -253,7 +253,7 @@ def _collector(store):
 
 @pytest.mark.parametrize("path", ["/v1/logs", "/v1/traces"])
 async def test_a_cold_collector_refuses_exports_without_storing(tmp_path, caplog, path):
-    from test_otel_collector import auth, code_batch
+    from otel_collector_fixtures import auth, code_batch
 
     store = LocalFileStore(tmp_path / "findings", instance="t")
     app = _collector(store)
@@ -270,7 +270,7 @@ async def test_a_cold_collector_refuses_exports_without_storing(tmp_path, caplog
 
 
 async def test_a_warm_collector_keeps_ingesting_on_its_last_known_good(tmp_path):
-    from test_otel_collector import auth, code_batch
+    from otel_collector_fixtures import auth, code_batch
 
     store = LocalFileStore(tmp_path / "findings", instance="t")
     _init(store)

@@ -265,7 +265,7 @@ async def test_a_busy_default_pool_does_not_fail_livez(sock_dir, monkeypatch):
 async def test_the_collector_answers_livez_while_a_batch_is_scanned(tmp_path, monkeypatch):
     """A batch was scanned on the event loop, holding /livez and /health for
     its whole length: long enough to be restarted mid-export."""
-    from test_otel_collector import auth, code_batch, make_policy
+    from otel_collector_fixtures import auth, code_batch, make_policy
 
     from forgd_verdict.otel.collect import collect as real
     from forgd_verdict.store.local import LocalFileStore

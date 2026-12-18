@@ -12,6 +12,15 @@ import logging
 
 import pytest
 from conftest import ASGIClient
+from otel_collector_fixtures import (
+    ORG,
+    SEEDED,
+    TOKEN,
+    auth,
+    code_batch,
+    make_policy,
+    stored,
+)
 from otlp_payloads import RESOURCE, logs_json, logs_protobuf, traces_json
 
 from forgd_verdict.otel import SURFACE_CODE
@@ -20,9 +29,13 @@ from forgd_verdict.policy import Policy, load_policy
 from forgd_verdict.store.base import SOURCE_OTEL_COLLECT
 from forgd_verdict.store.local import LocalFileStore
 
-TOKEN = "otel-token-for-the-tests-only"
-ORG = "org-abc"
-SEEDED = "AKIAIOSFODNN7EXAMPLE"
+
+@pytest.fixture
+def collector(tmp_path):
+    store = LocalFileStore(tmp_path / "findings", instance="test")
+    c = Collector(make_policy(), store=store)
+    yield c
+    c.close()
 
 
 @pytest.fixture(autouse=True)
@@ -34,50 +47,6 @@ def _store_in_tmp(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("FORGD_VERDICT_STORE", str(tmp_path / "findings"))
     monkeypatch.setenv("FORGD_HASH_SALT", "test-deployment-salt")
-
-
-def make_policy(**otel_overrides):
-    raw = json.loads(json.dumps(load_policy("policy.yaml").raw, default=str))
-    raw["otel"].update(
-        {"orgs": [{"id": ORG, "label": "primary", "token": TOKEN}], **otel_overrides}
-    )
-    return Policy(raw=raw)
-
-
-@pytest.fixture
-def collector(tmp_path):
-    store = LocalFileStore(tmp_path / "findings", instance="test")
-    c = Collector(make_policy(), store=store)
-    yield c
-    c.close()
-
-
-def code_batch(prompt: str = f"deploy with {SEEDED}"):
-    return logs_json(
-        [
-            {
-                "attributes": {
-                    "event.name": "claude_code.user_prompt",
-                    "prompt": prompt,
-                    "session.id": "sess-1",
-                    "prompt.id": "turn-1",
-                    "user.email": "someone@example.com",
-                },
-                "body": "",
-            }
-        ],
-        RESOURCE,
-    )
-
-
-def auth(extra: dict | None = None) -> dict:
-    return {"authorization": f"Bearer {TOKEN}",
-            "content-type": "application/json", **(extra or {})}
-
-
-def stored(collector):
-    collector.sink.close()
-    return list(collector.sink.store.read_verdicts())
 
 
 async def test_a_claude_code_export_produces_a_finding_for_the_right_org(collector):

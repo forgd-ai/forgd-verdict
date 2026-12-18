@@ -13,7 +13,7 @@ import random
 
 import pytest
 from conftest import ASGIClient
-from test_otel_collector import auth, make_policy
+from otel_collector_fixtures import auth, make_policy
 
 from forgd_verdict.otel.app import Collector
 from forgd_verdict.otel.payload import DecodedTooLarge, DecodeError, TooManyRecords, decode

@@ -305,9 +305,9 @@ def test_otel_forwards_only_the_head():
 
 
 async def test_the_collector_records_and_counts_an_unscanned_middle(tmp_path, monkeypatch):
+    from otel_collector_fixtures import auth, stored
+    from otel_collector_fixtures import make_policy as otel_policy
     from otlp_payloads import RESOURCE, logs_json
-    from test_otel_collector import auth, stored
-    from test_otel_collector import make_policy as otel_policy
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.store.local import LocalFileStore
@@ -701,9 +701,9 @@ def test_a_value_cut_at_max_depth_is_scanned_as_truncated(detectors, encoding):
 
 
 async def test_the_collector_records_content_past_max_depth_as_unscanned(tmp_path, monkeypatch):
+    from otel_collector_fixtures import auth, stored
+    from otel_collector_fixtures import make_policy as otel_policy
     from otlp_payloads import RESOURCE, _json_attrs
-    from test_otel_collector import auth, stored
-    from test_otel_collector import make_policy as otel_policy
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.otel.payload import MAX_DEPTH

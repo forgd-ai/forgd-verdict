@@ -138,8 +138,8 @@ def test_an_unrecognised_attribute_name_is_held_bounded(tmp_path, monkeypatch):
     import asyncio
 
     from conftest import ASGIClient
+    from otel_collector_fixtures import auth, make_policy
     from otlp_payloads import RESOURCE, logs_json
-    from test_otel_collector import auth, make_policy
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.store.local import LocalFileStore

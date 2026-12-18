@@ -13,7 +13,7 @@ import threading
 
 import pytest
 from conftest import ASGIClient
-from test_otel_collector import auth, code_batch, make_policy
+from otel_collector_fixtures import auth, code_batch, make_policy
 
 from forgd_verdict.otel import app as otel_app
 from forgd_verdict.otel.app import Collector

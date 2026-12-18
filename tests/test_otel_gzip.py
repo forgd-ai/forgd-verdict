@@ -14,8 +14,8 @@ import zlib
 
 import pytest
 from conftest import ASGIClient
+from otel_collector_fixtures import SEEDED, auth, code_batch, make_policy, stored
 from otlp_payloads import RESOURCE, logs_protobuf
-from test_otel_collector import SEEDED, auth, code_batch, make_policy, stored
 
 from forgd_verdict.otel.app import Collector
 from forgd_verdict.store.local import LocalFileStore

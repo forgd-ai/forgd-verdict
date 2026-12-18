@@ -128,8 +128,8 @@ def test_the_verdict_server(tmp_path):
 
 
 def test_the_collector(tmp_path):
-    from test_otel_collector import auth
-    from test_otel_collector import make_policy as otel_policy
+    from otel_collector_fixtures import auth
+    from otel_collector_fixtures import make_policy as otel_policy
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.store.local import LocalFileStore
