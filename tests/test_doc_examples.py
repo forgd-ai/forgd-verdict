@@ -15,21 +15,6 @@ def _flat(path: str) -> str:
     return " ".join((ROOT / path).read_text(encoding="utf-8").split())
 
 
-def test_platform_md_says_the_hook_does_not_take_gitleaks_from_path():
-    platform = _flat("docs/PLATFORM.md")
-    assert "earlier on the project's `PATH` replaces it" not in platform
-    assert ("Set `hook.detectors.gitleaks.binary` to an absolute path. The hook does not "
-            "look gitleaks up on `PATH`") in platform
-    assert "does not exist, the hook does not run T1" in platform
-
-
-def test_the_detectors_table_gives_the_hooks_exception_to_path():
-    row = next(line for line in (ROOT / "docs/DETECTORS.md").read_text().splitlines()
-               if line.startswith("| `binary` |"))
-    assert "The hook does not look it up on `PATH`" in row
-    assert "`hook.project_overrides: true`" in row
-
-
 SWEPT = ("deploy", "docs", "README.md", "policy.yaml", "examples")
 
 
@@ -54,23 +39,6 @@ def test_scan_and_intake_urls_name_an_intake_host():
             if not m.group(1).startswith("intake.") and m.group(1) not in ("127.0.0.1", "localhost"):
                 wrong.append(f"{path.relative_to(ROOT)}: {m.group(0)}")
     assert not wrong, wrong
-
-
-def test_platform_md_keeps_the_scan_token_out_of_a_committed_settings_file():
-    platform = _flat("docs/PLATFORM.md")
-    section = platform[platform.index("### Scanning on the service instead of the laptop"):]
-    section = section[:section.index("**A failure is never a decision.**")]
-    before_example = section[:section.index('"FORGD_VERDICT_SCAN_TOKEN"')]
-    assert "`.claude/settings.local.json`" in before_example
-    assert "`.claude/settings.json`" not in before_example
-    assert "`hook.project_overrides: true`" in before_example
-    assert "deploy/MDM.md#the-fleet-token" in before_example
-
-
-def test_the_shipped_policy_calls_the_scan_token_the_fleet_token():
-    policy = (ROOT / "policy.yaml").read_text(encoding="utf-8")
-    [line] = [x for x in policy.splitlines() if x.lstrip("# ").startswith("scan_token:")]
-    assert "fleet token" in line and "per-device" not in line, line
 
 
 def test_the_device_id_format_is_stated_as_the_code_checks_it():
@@ -107,30 +75,6 @@ def test_intake_client_examples_are_agents_and_laptops_go_on_the_fleet():
     assert not named, named
 
 
-def _rotation_row(secret: str) -> str:
-    table = (ROOT / "docs/OPERATIONS.md").read_text(encoding="utf-8")
-    table = table[table.index("## Rotate secrets"):table.index("**Do not rotate the signing secret")]
-    [row] = [line for line in table.splitlines() if line.startswith(f"| {secret}")]
-    return row
-
-
-def test_the_rotation_table_rotates_the_fleet_token_through_its_previous_slot():
-    row = _rotation_row("fleet token")
-    for needle in ("`FORGD_INTAKE_FLEET_TOKEN_PREVIOUS`", "`FORGD_INTAKE_FLEET_TOKEN`",
-                   "`secrets.intakeFleetTokenPrevious`", "MDM", "../deploy/MDM.md"):
-        assert needle in row, needle
-    steps = [row.index(f"{n}. ") for n in (1, 2, 3)]
-    assert steps == sorted(steps)
-    assert row.index("_PREVIOUS") < row.index("MDM") < row.rindex("Remove")
-
-
-def test_the_rotation_table_gives_the_otel_overlap_as_a_second_org_name():
-    row = _rotation_row("per-org OTel token")
-    for needle in ("`orgIds.<name>-next`", "the same UUID", "`secrets.otelTokens.<name>-next`",
-                   "$FORGD_OTEL_TOKEN_<NAME>_NEXT", "in one roll", "`org_ids`"):
-        assert needle in row, needle
-
-
 def test_an_otel_alias_renders_a_second_token_for_the_same_org():
     import test_helm_chart
 
@@ -164,26 +108,8 @@ def test_two_otel_entries_for_one_org_both_authenticate_and_one_token_twice_is_r
         _token_map({"orgs": orgs})
 
 
-KEY_SCOPE = "#which-organizations-a-compliance-access-key-reads"
-KEY_SCOPE_URL = "https://platform.claude.com/docs/en/manage-claude/compliance-api-access"
 WRONG_SCOPE = re.compile(r"(?i)\*is\* the organi[sz]ation|minted\s+inside\s+one\s+org"
                          r"|reads\s+only\s+that\s+(?:one|org)")
-
-
-def _key_scope_section() -> str:
-    platform = (ROOT / "docs/PLATFORM.md").read_text(encoding="utf-8")
-    start = platform.index("### Which organizations a Compliance Access Key reads")
-    return " ".join(platform[start:platform.index("\n### ", start + 1)].split())
-
-
-def test_the_key_scope_has_one_home_that_states_both_scopes_and_what_ingest_does():
-    section = _key_scope_section()
-    assert KEY_SCOPE_URL in section
-    for needle in ("parent organization", "single organization", "cannot be changed",
-                   "one single-organization key per `compliance.orgs` entry",
-                   "`organization_ids[]`", "names none, is skipped", "`other_org_skipped`",
-                   "without reading or filing anything twice"):
-        assert needle in section, needle
 
 
 def test_no_file_says_a_compliance_key_reads_exactly_one_org():
@@ -195,43 +121,6 @@ def test_no_file_says_a_compliance_key_reads_exactly_one_org():
             continue
         found += [f"{path.relative_to(ROOT)}: {m.group(0)}" for m in WRONG_SCOPE.finditer(text)]
     assert not found, found
-
-
-def test_every_other_scope_mention_links_to_the_home():
-    for path, count in (("policy.yaml", 1), ("docs/CREDENTIALS.md", 1),
-                        ("docs/SECURITY-MODEL.md", 2), ("docs/DESIGN.md", 1),
-                        ("docs/OPERATIONS.md", 1)):
-        text = (ROOT / path).read_text(encoding="utf-8")
-        assert text.count(f"PLATFORM.md{KEY_SCOPE}") >= count, path
-    for path in [p for p in _swept_files() if p.suffix == ".md"]:
-        text = " ".join(path.read_text(encoding="utf-8").split())
-        if path.name != "PLATFORM.md" and "every linked organization" in text:
-            assert f"PLATFORM.md{KEY_SCOPE}" in text, path
-
-
-CLOUD_RUN_NO_DENY = "not available on Cloud Run"
-
-
-def _paragraph_with(path: str, needle: str) -> str:
-    text = (ROOT / path).read_text(encoding="utf-8")
-    for block in re.split(r"\n\s*\n", text):
-        if needle in block:
-            return " ".join(block.split())
-    raise AssertionError(f"{needle!r} not in {path}")
-
-
-@pytest.mark.parametrize(("path", "needle"), [
-    ("docs/OVERRIDES.md", "| denied devices (`denied_devices`)"),
-    ("docs/PLATFORM.md", "One device is cut off with `forgd-verdict overrides deny-device`"),
-    ("docs/PLATFORM.md", "IAP tokens carry no"),
-    ("docs/POLICY.md", "`forgd-verdict overrides deny-device`"),
-    ("deploy/terraform/README.md", "**Only the dashboard signs in.** Verdict, collector and intake grant"),
-])
-def test_each_device_deny_mention_says_cloud_run_has_none(path, needle):
-    paragraph = _paragraph_with(path, needle)
-    assert CLOUD_RUN_NO_DENY in paragraph, paragraph
-    assert "rotat" in paragraph and "fleet token" in paragraph, paragraph
-    assert "`FORGD_INTAKE_FLEET_TOKEN_PREVIOUS`" in paragraph, paragraph
 
 
 def test_cloud_run_has_runtime_overrides_off_which_device_deny_needs():

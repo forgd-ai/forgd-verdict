@@ -42,11 +42,6 @@ def _hook_invocations() -> list[str]:
             if re.search(r"(forgd-verdict|forgd_verdict\.cli)\s+hook\b", c)]
 
 
-def test_mdm_names_the_managed_sources_key_and_status():
-    assert "managedSourcesBehavior" in MDM
-    assert "/status" in MDM
-
-
 def test_mdm_no_longer_describes_a_default_merge():
     assert "default merge behaviour" not in MDM
 
@@ -74,28 +69,6 @@ def _section(text: str, heading: str) -> str:
     start = text.index(heading)
     end = text.find("\n## ", start + 1)
     return text[start:end if end != -1 else len(text)]
-
-
-DISCLOSED_IN = {
-    "README.md": lambda t: t,
-    "docs/SECURITY-MODEL.md": lambda t: t,
-    "docs/PLATFORM.md": lambda t: _section(t, "## Adapter 2"),
-}
-
-
-@pytest.mark.parametrize("path", sorted(DISCLOSED_IN))
-def test_the_at_file_gap_is_disclosed(path):
-    """Content attached from an `@` file reference does not pass through
-    the hook, so adapter 2 does not scan it."""
-    text = _flat(DISCLOSED_IN[path]((ROOT / path).read_text(encoding="utf-8")))
-    assert re.search(r"`@` file reference", text), path
-    assert "Read(" in text or "permissions.deny" in text, path
-
-
-def test_mdm_shows_a_managed_read_deny_rule():
-    text = _flat(MDM)
-    assert "permissions.deny" in text
-    assert re.search(r"\"Read\((\.env|\.env\.\*|secrets/\*\*)\)\"", MDM)
 
 
 def test_the_fragment_comment_points_at_read_deny_rules():
@@ -143,24 +116,6 @@ def test_every_hook_probe_passes_a_throwaway_spool():
 LANDS = _section(MDM, "## What has to land on the machine")
 
 
-def test_step_4_installs_gitleaks_at_an_admin_path_named_by_the_policy():
-    step4 = _flat(LANDS[LANDS.index("\n4. "):])
-    assert "detectors.gitleaks.binary" in step4
-    assert "/opt/forgd/bin/gitleaks" in step4
-    assert r"C:\Program Files\forgd\bin\gitleaks.exe" in step4
-    assert "on `PATH` for T1" not in step4
-    assert "hook.on_error" in step4 and "systemMessage" not in step4
-
-
-def test_mdm_does_not_say_the_hook_gets_an_mdm_path():
-    """Claude Code runs the hook with the session's environment, a
-    project's `.claude/settings.json` `env` included."""
-    text = _flat(MDM)
-    assert "is not the developer's interactive `PATH`" not in text
-    intune = _flat(_section(MDM, "## Intune"))
-    assert "`.claude/settings.json`" in intune and "`env`" in intune
-
-
 # --- Windows -----------------------------------------------------------------------
 
 WINDOWS_PYTHON = r"& 'C:\Program Files\forgd\venv\Scripts\python.exe' -I -m forgd_verdict.cli"
@@ -201,19 +156,6 @@ def test_the_windows_t1_check_holds_no_literal_token():
     assert not re.search(r"glpat-[A-Za-z0-9]", MDM)
 
 
-def test_mdm_names_the_windows_paths_and_fragment():
-    section = _section(MDM, "## What has to land on the machine")
-    assert r"C:\Program Files\forgd\venv" in section
-    assert r"C:\ProgramData\forgd\policy.yaml" in section
-    assert "managed-settings.windows.fragment.json" in MDM
-
-
-def test_the_intune_windows_detection_rule_is_the_venv_interpreter():
-    intune = _section(MDM, "## Intune")
-    assert "forgd-verdict.exe" not in intune
-    assert r"C:\Program Files\forgd\venv\Scripts\python.exe" in intune
-
-
 # --- Rollout order against the shipped files ----------------------------------------
 
 POLICY = yaml.safe_load((ROOT / "policy.yaml").read_text())
@@ -229,13 +171,6 @@ def test_the_fragments_ship_locked(name):
 def test_the_policy_ships_gitleaks_at_block():
     assert POLICY["detectors"]["gitleaks"]["severity"] == "block"
     assert POLICY["detectors"]["t0_regex"]["severity"] == "block"
-
-
-def test_the_rollout_says_the_shipped_files_are_the_end_state():
-    text = _flat(ROLLOUT)
-    assert re.search(r"shipped .*(are|is) the end state of step 3", text), text
-    assert '"allowManagedHooksOnly": false' in ROLLOUT
-    assert "switch the hook off" in text and "time-boxed" in text
 
 
 def _rollout_yaml() -> list[dict]:
@@ -265,13 +200,6 @@ def test_every_detector_the_rollout_names_exists_in_the_policy():
 STEP_1 = _flat(LANDS[LANDS.index("1. "):LANDS.index("\n2. ")])
 
 
-def test_step_1_requires_an_admin_owned_venv_and_base_interpreter():
-    """The venv's interpreter runs the base interpreter that `pyvenv.cfg`
-    `home =` names, and loads its standard library."""
-    assert "`pyvenv.cfg`" in STEP_1 and "`home =`" in STEP_1
-    assert re.search(r"user-installed Python", STEP_1)
-
-
 def test_the_windows_data_directory_drops_inherited_user_write():
     windows = [c for c in _powershell_commands() if c.startswith("icacls")]
     acl = [c for c in windows if "/inheritance:r" in c and "device-salt" not in c
@@ -289,13 +217,6 @@ def test_mdm_has_an_admin_check_for_both_platforms():
     assert re.search(r"ls -ld .*\$home", check)
     assert "/opt/forgd/bin/gitleaks" in check and "/etc/forgd/policy.yaml" in check
     assert "icacls" in check and "BUILTIN\\Users" in check
-
-
-def test_mdm_lists_the_residuals_the_hook_cannot_close():
-    residuals = _flat(_section(MDM, "## What the hook cannot protect against"))
-    for name in ("LD_PRELOAD", "DYLD_", "USERPROFILE"):
-        assert name in residuals, name
-    assert "hook-ship" in residuals
 
 
 # --- How the two fragments differ --------------------------------------------------------

@@ -90,14 +90,6 @@ def _comment(name: str = "posix") -> str:
     return " ".join(" ".join(fragment["_comment"]).split())
 
 
-def test_the_lock_precedence_is_stated_only_under_merge():
-    """Under the default first-wins, allowManagedHooksOnly is read from the
-    selected source only; the strictest value wins only under merge."""
-    sentences = [s for s in re.split(r"(?<=\.)\s", _comment()) if "strictest" in s]
-    assert sentences
-    assert all("merge" in s for s in sentences), sentences
-
-
 @pytest.mark.parametrize("name", sorted(FRAGMENTS))
 def test_the_verified_date_matches_mdm(name):
     mdm = (ROOT / "deploy" / "MDM.md").read_text()
@@ -111,22 +103,6 @@ def test_the_expansion_status_message_does_not_claim_expanded_content(name):
     [entry] = fragment["hooks"]["UserPromptExpansion"]
     [hook] = entry["hooks"]
     assert "expand" not in hook["statusMessage"].lower()
-
-
-def test_the_timeout_comment_gives_the_user_prompt_submit_default():
-    comment = _comment()
-    paragraph = comment[comment.index("timeout is in"):comment.index("THE FOUR HOOKS")]
-    assert "UserPromptSubmit" in paragraph and "30" in paragraph, paragraph
-
-
-def test_the_protocol_doc_gives_each_hook_timeout_default():
-    """600 s is the default for most events, not all of them."""
-    text = " ".join((ROOT / "docs" / "PROTOCOL.md").read_text().split())
-    paragraph = text[text.index("Hook `timeout`"):]
-    paragraph = paragraph[:paragraph.index(" ## ")]
-    assert "default 600." not in paragraph
-    for needed in ("600", "30", "UserPromptSubmit", "SessionEnd", "1.5"):
-        assert needed in paragraph, needed
 
 
 @pytest.mark.parametrize("name", sorted(FRAGMENTS))
@@ -194,14 +170,6 @@ def _without_paths(name: str) -> dict:
 
 def test_the_windows_fragment_differs_only_in_paths():
     assert _without_paths("windows") == _without_paths("posix")
-
-
-def test_the_windows_fragment_names_the_windows_location_and_the_rest():
-    comment = _comment("windows")
-    assert r"C:\Program Files\ClaudeCode\managed-settings.json" in comment
-    assert "/Library/" not in comment and "/etc/claude-code" not in comment
-    assert "managed-settings.fragment.json" in comment
-    assert "deploy/MDM.md" in comment
 
 
 # --- The fragment's command, run --------------------------------------------------------

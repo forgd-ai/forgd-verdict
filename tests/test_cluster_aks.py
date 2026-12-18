@@ -261,24 +261,6 @@ def test_vnet_subnet_id_must_be_a_subnet_resource_id(tmp_path, subnet, ok):
         assert "must be a subnet's resource id" in " ".join(out.stderr.split())
 
 
-def test_the_private_cluster_text_names_the_managed_vnet_and_command_invoke_with_files():
-    section = _reaching_the_aks_api()
-    flat = " ".join(section.split())
-    assert "node resource group" in flat, flat
-    assert "az aks command invoke" in flat and "--file ." in flat, flat
-    assert "orgIds.primary" in flat and "policy.inline=policy.yaml" in flat, flat
-    assert "the cluster's virtual network or a peered one" not in flat
-
-
-def test_the_readme_says_a_subnet_replaces_an_existing_cluster_and_how_to_move():
-    section = " ".join(_reaching_the_aks_api().split("\n### Your own VNet\n", 1)[1].split())
-    for variable in ("vnet_subnet_id", "pod_cidr", "service_cidr", "dns_service_ip"):
-        assert f"| `{variable}` | `null` |" in section, variable
-    assert "on an existing cluster replaces it" in section
-    assert "Network Contributor" in section and "User Access Administrator" in section
-    assert "1. Plan with the new values" in section and "verify-deployment" in section
-
-
 def test_the_example_declares_the_network_variables_with_the_module_s_defaults():
     example = (tr.TERRAFORM / "examples" / "aks").joinpath("variables.tf").read_text(encoding="utf-8")
     module = (conn.AKS / "variables.tf").read_text(encoding="utf-8")

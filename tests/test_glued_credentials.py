@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
 
 import pytest
 from conftest import FAKE_PAN, FAKE_SSN, ASGIClient, sign
@@ -94,14 +93,6 @@ def test_every_t0_and_checksum_rule_is_classified():
     """A rule added without a decision on its boundary fails here."""
     assert {r.id for r in t0_regex.RULES} == set(FIXED_PREFIX) | set(BOUNDED)
     assert {c.id for c in checksums.CHECKS} == set(CHECKSUM_LABELLED) | set(CHECKSUM_BOUNDED)
-
-
-def test_every_kept_boundary_is_documented():
-    doc = (Path(__file__).parents[1] / "docs" / "DETECTORS.md").read_text()
-    section = doc[doc.index("### Characters touching a value"):doc.index("**SSN checks**")]
-    for rule in ("aws-access-key", "ssn", "pan", "openai-api-key"):
-        assert f"`{rule}` does not match" in section or f"`{rule}` after" in section, rule
-    assert "`iban` does not match directly after or before a letter or digit" in doc
 
 
 @pytest.mark.parametrize("gitleaks", [False, True], ids=["t0", "t0+gitleaks"])

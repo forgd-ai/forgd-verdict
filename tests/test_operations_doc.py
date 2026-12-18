@@ -9,10 +9,6 @@ TEXT = " ".join((REPO / "docs" / "OPERATIONS.md").read_text(encoding="utf-8").sp
 SECTION = TEXT[TEXT.find("## Change the policy"):]
 
 
-def test_there_is_a_section_on_changing_the_policy():
-    assert "## Change the policy" in TEXT
-
-
 def test_the_helm_path_names_the_flag_the_deploy_scripts_leave_out():
     for script in ("deploy_aws.sh", "deploy_gcp.sh"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")

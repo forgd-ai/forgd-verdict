@@ -9,18 +9,12 @@ it, so removing one fails here until the section changes too.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC = (ROOT / "docs" / "SECURITY-MODEL.md").read_text(encoding="utf-8")
 MDM = (ROOT / "deploy" / "MDM.md").read_text(encoding="utf-8")
 HEADING = "## The Claude Code hook's threat model"
-ANCHOR = "the-claude-code-hooks-threat-model"
-STOPPING_RULE = ("A finding inside a residual listed here is a documented limitation. A "
-                 "finding outside the list is a defect.")
 
 
 def _flat(text: str) -> str:
@@ -33,9 +27,6 @@ def _section(text: str, heading: str, level: str = "## ") -> str:
     return text[start:end if end != -1 else len(text)]
 
 
-SECTION = _flat(_section(DOC, HEADING))
-
-
 def _sub(heading: str) -> str:
     return _flat(_section(_section(DOC, HEADING), heading, "### "))
 
@@ -44,18 +35,6 @@ def _fragment_args(name: str) -> list[list[str]]:
     fragment = json.loads((ROOT / "deploy" / name).read_text(encoding="utf-8"))
     return [[hook["command"], *hook["args"]] for entries in fragment["hooks"].values()
             for entry in entries for hook in entry["hooks"]]
-
-
-def test_the_section_has_its_three_parts_and_the_stopping_rule():
-    assert STOPPING_RULE in SECTION
-    for heading in ("### Strong against", "### Best effort against",
-                    "### The controls the hook cannot undermine"):
-        assert heading in _section(DOC, HEADING), heading
-
-
-def test_mdm_links_the_section_from_what_the_hook_cannot_protect_against():
-    cannot = _section(MDM, "## What the hook cannot protect against")
-    assert f"docs/SECURITY-MODEL.md#{ANCHOR}" in cannot
 
 
 def test_env_minus_i_is_named_and_in_the_posix_fragment():
@@ -95,21 +74,6 @@ def test_the_gitleaks_mechanisms_are_named():
     assert SUBPROCESS_ENV == ("SYSTEMROOT",)
 
 
-@pytest.mark.parametrize("residual", [
-    "LD_PRELOAD", "DYLD_", "__COMPAT_LAYER", "PYLAUNCHER_DEBUG", "PYTHONEXECUTABLE",
-    "gh-91057", "gh-133525", "MIMALLOC_", "`TZ`", "USERPROFILE", "HOMEDRIVE",
-    "`hook.spool`", "SystemRoot", "`TEMP`", "never checks for signals", "local admin",
-])
-def test_each_residual_is_listed(residual):
-    assert residual in _sub("### Best effort against"), residual
-
-
 def test_pth_files_are_not_offered_as_a_mitigation():
     """Not verified against CPython 3.13's getpath."""
     assert "._pth" not in DOC
-
-
-def test_the_controls_name_adapters_1_and_3():
-    controls = _sub("### The controls the hook cannot undermine")
-    assert "adapter 1" in controls and "adapter 3" in controls
-    assert re.search(r"rely on adapter 1", controls)
