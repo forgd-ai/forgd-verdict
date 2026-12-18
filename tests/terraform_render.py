@@ -1,12 +1,16 @@
 """Every resource and data source a module plans, rendered with mocked providers.
 
-`render(module_dir, variables, ...)` copies the module's .tf files, runs
-`terraform test` with each provider mocked, and returns every resource and
-data source in the module by address, with the value terraform computed for
-it after a mocked apply: an object, a list under count, a map under
-for_each. Nothing reaches a cloud. The value comes back through a failed
-assertion's error message, the one place `terraform test` prints an
-expression's value.
+`render_many(tmp, [(module_dir, variables), ...], ...)` copies the module's
+.tf files once per case, runs one `terraform test` with a run per case and
+each provider mocked, and returns, per case, every resource and data source
+in the module by address, with the value terraform computed for it after a
+mocked apply: an object, a list under count, a map under for_each. Nothing
+reaches a cloud. The value comes back through a failed assertion's error
+message, the one place `terraform test` prints an expression's value.
+
+Each `terraform test` costs a provider start, and each further run in it far
+less, so a test file declares its cases on a `Renders` and they render
+together the first time one is read.
 
 A mock provider fills every computed attribute with a random string, and the
 provider still validates what it receives, so the attributes other resources
@@ -21,13 +25,15 @@ before the tests.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -70,8 +76,16 @@ def _hcl(value) -> str:
     return json.dumps(value)
 
 
-def _test_file(module: Path, providers: list[str], mock_data: dict[str, dict],
+class Refused(AssertionError):
+    """Terraform refused a configuration; the message is its errors."""
+
+
+def _test_file(cases: list[tuple[Path, dict]], providers: list[str], mock_data: dict[str, dict],
                overrides: Callable[[str, str, str], dict]) -> str:
+    """One run per case, each applying its own copy of a module as `./case<i>`
+    with a state of its own, so no run sees another's values. The runs are
+    parallel, which also keeps one that terraform refuses from skipping the
+    runs after it."""
     out = []
     for p in providers:
         out.append(f'mock_provider "{p}" {{')
@@ -79,42 +93,69 @@ def _test_file(module: Path, providers: list[str], mock_data: dict[str, dict],
             if kind.startswith(p + "_"):
                 out.append(f'  mock_data "{kind}" {{\n    defaults = {_hcl(defaults)}\n  }}')
         out.append("}")
-    dump = []
-    for block, kind, name in addresses(module):
-        ref = f"data.{kind}.{name}" if block == "data" else f"{kind}.{name}"
-        dump.append(f'    "{ref}" = {ref}')
-        values = overrides(block, kind, name)
-        if values:
-            target = "override_data" if block == "data" else "override_resource"
-            out.append(f"{target} {{\n  target = {ref}\n  values = {_hcl(values)}\n}}")
-    out.append('run "render" {\n  command = apply')
-    out.append("  assert {")
-    out.append('    condition     = var.render_never == "fails"')
-    # Mocked values only, so a sensitive attribute is safe to print.
-    out.append("    error_message = nonsensitive(sensitive(jsonencode({\n" + "\n".join(dump) + "\n    })))")
-    out.append("  }\n}")
+    for i, (module, variables) in enumerate(cases):
+        out.append(f'run "case{i}" {{\n  command   = apply\n  parallel  = true\n  state_key = "case{i}"\n'
+                   f'  module {{\n    source = "./case{i}"\n  }}')
+        out.append("  variables {")
+        out.extend(f"    {k} = {_hcl(v)}" for k, v in variables.items())
+        out.append("  }")
+        dump = []
+        for block, kind, name in addresses(module):
+            ref = f"data.{kind}.{name}" if block == "data" else f"{kind}.{name}"
+            dump.append(f'      "{ref}" = {ref}')
+            values = overrides(block, kind, name)
+            if values:
+                target = "override_data" if block == "data" else "override_resource"
+                out.append(f"  {target} {{\n    target = {ref}\n    values = {_hcl(values)}\n  }}")
+        out.append("  assert {")
+        out.append('    condition     = var.render_never == "fails"')
+        # Mocked values only, so a sensitive attribute is safe to print.
+        out.append("    error_message = nonsensitive(sensitive(jsonencode({\n" + "\n".join(dump) + "\n    })))")
+        out.append("  }\n}")
     return "\n".join(out) + "\n"
 
 
-def render_once(tmp: Path, module: Path, variables: dict, *, providers: list[str],
-                plugins: Path, mock_data: dict[str, dict],
-                overrides: Callable[[str, str, str], dict]) -> dict:
+def _required_providers(cases: list[tuple[Path, dict]]) -> str:
+    """The root's `terraform` block: the first case module's
+    `required_providers`. A mock_provider names a provider of the root, which
+    without this resolves a short name like azapi to hashicorp/azapi."""
+    for f in sorted(cases[0][0].glob("*.tf")):
+        text = f.read_text(encoding="utf-8")
+        start = text.find("required_providers {")
+        if start < 0:
+            continue
+        depth = 0
+        for end in range(start, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            if text[end] == "}" and depth == 0:
+                return f"terraform {{\n  {text[start:end + 1]}\n}}\n"
+    return ""
+
+
+def render_many(tmp: Path, cases: list[tuple[Path, dict]], *, providers: list[str], plugins: Path,
+                mock_data: dict[str, dict], overrides: Callable[[str, str, str], dict]) -> list[dict | Refused]:
+    """Each (module, variables) in `cases` rendered, in one `terraform test`:
+    its rendering, or for a case terraform refuses, a Refused holding its
+    errors."""
     if tmp.exists():
         shutil.rmtree(tmp)
     (tmp / "tests").mkdir(parents=True)
-    for f in [*module.glob("*.tf"), *module.glob("*.json")]:
-        shutil.copy(f, tmp / f.name)
-    (tmp / "render.tf").write_text(
-        'variable "render_never" {\n  type    = string\n  default = "never"\n}\n', encoding="utf-8")
-    (tmp / "terraform.tfvars.json").write_text(json.dumps(variables), encoding="utf-8")
+    (tmp / "main.tf").write_text(_required_providers(cases), encoding="utf-8")
+    for i, (module, _) in enumerate(cases):
+        case = tmp / f"case{i}"
+        case.mkdir()
+        for f in [*module.glob("*.tf"), *module.glob("*.json")]:
+            shutil.copy(f, case / f.name)
+        (case / "render.tf").write_text(
+            'variable "render_never" {\n  type    = string\n  default = "never"\n}\n', encoding="utf-8")
     (tmp / "tests" / "render.tftest.hcl").write_text(
-        _test_file(module, providers, mock_data, overrides), encoding="utf-8")
+        _test_file(cases, providers, mock_data, overrides), encoding="utf-8")
     init = subprocess.run([terraform, f"-chdir={tmp}", "init", "-input=false", "-no-color",
                            f"-plugin-dir={plugins}"], capture_output=True, text=True, timeout=300)
     assert init.returncode == 0, init.stderr
     run = subprocess.run([terraform, f"-chdir={tmp}", "test", "-json", "-no-color"],
-                         capture_output=True, text=True, timeout=300)
-    rendered, errors = None, []
+                         capture_output=True, text=True, timeout=300 + 10 * len(cases))
+    rendered, errors = {}, {}
     for line in run.stdout.splitlines():
         try:
             event = json.loads(line)
@@ -122,11 +163,26 @@ def render_once(tmp: Path, module: Path, variables: dict, *, providers: list[str
             continue
         diag = event.get("diagnostic") or {}
         if diag.get("summary") == "Test assertion failed" and diag.get("detail"):
-            rendered = json.loads(diag["detail"])
+            rendered[event.get("@testrun")] = json.loads(diag["detail"])
         elif diag.get("severity") == "error":
-            errors.append(f"{diag.get('summary')}: {diag.get('detail')}")
-    assert rendered is not None, "\n".join(errors) or run.stdout[-4000:] + run.stderr[-4000:]
-    return rendered
+            errors.setdefault(event.get("@testrun"), []).append(f"{diag.get('summary')}: {diag.get('detail')}")
+    tail = [run.stdout[-4000:] + run.stderr[-4000:]]
+    return [rendered[f"case{i}"] if f"case{i}" in rendered
+            else Refused("\n".join(errors.get(f"case{i}") or errors.get(None) or tail))
+            for i in range(len(cases))]
+
+
+def _or_raise(got: dict | Refused) -> dict:
+    if isinstance(got, Refused):
+        raise got
+    return got
+
+
+def render_once(tmp: Path, module: Path, variables: dict, **kw) -> dict:
+    """`module` rendered once with `variables`. Raises Refused with
+    terraform's errors when it refuses them."""
+    [got] = render_many(tmp, [(module, variables)], **kw)
+    return _or_raise(got)
 
 
 def _noise(a, b, path=()) -> set[tuple]:
@@ -138,11 +194,104 @@ def _noise(a, b, path=()) -> set[tuple]:
     return set() if a == b else {path}
 
 
+def render_twice(tmp: Path, cases: list[tuple[Path, dict]], **kw) -> list[tuple[dict, set[tuple]]]:
+    """Each case's rendering, and the paths in it a mock left random, found
+    by rendering every case twice in one `terraform test`."""
+    got = [_or_raise(g) for g in render_many(tmp, [c for c in cases for _ in (0, 1)], **kw)]
+    return [(got[2 * i], _noise(got[2 * i], got[2 * i + 1])) for i in range(len(cases))]
+
+
 def render(tmp: Path, module: Path, variables: dict, **kw) -> tuple[dict, set[tuple]]:
     """The rendering, and the paths in it a mock left random."""
-    first = render_once(tmp / "a", module, variables, **kw)
-    second = render_once(tmp / "b", module, variables, **kw)
-    return first, _noise(first, second)
+    [got] = render_twice(tmp, [(module, variables)], **kw)
+    return got
+
+
+# Set by conftest to a directory every xdist worker of one run shares.
+CACHE: Path | None = None
+
+
+class Renders(Mapping):
+    """Cases of one module, each a dict of variables over `base`, rendered
+    together in one `terraform test` the first time any of them is read.
+    `add` registers a case at import and returns its key, so a test file
+    declares each case beside the test that reads it and every case is known
+    before the first render. Under xdist the first worker to read renders,
+    holding a lock in CACHE, and the others read its result. With `twice`,
+    `noise(key)` gives the paths a mock left random in that case."""
+
+    def __init__(self, name: str, base: dict | None = None, *, module_dir: Path | None = None,
+                 twice: bool = False, **config):
+        self.name, self.base, self.twice = name, base or {}, twice
+        self.cases: dict[str, dict] = {}
+        self.module_dir = module_dir or module(name)
+        self.config = config or MODULES[name]
+        self._got: dict | None = None
+
+    def add(self, **variables) -> str:
+        """The key of the case `base` with `variables` over it."""
+        assert self._got is None, "a case added after the cases rendered"
+        case = {**self.base, **variables}
+        key = json.dumps(case, sort_keys=True)
+        self.cases.setdefault(key, case)
+        return key
+
+    def _key(self) -> str:
+        files = {f.name: f.read_text(encoding="utf-8")
+                 for f in sorted([*self.module_dir.glob("*.tf"), *self.module_dir.glob("*.json")])}
+        config = {k: getattr(v, "__qualname__", v) for k, v in self.config.items()}
+        blob = json.dumps([self.name, files, self.cases, self.twice, config], sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode()).hexdigest()[:20]
+
+    def _render(self, tmp: Path) -> dict:
+        kw = {**self.config, "plugins": plugin_dir(self.module_dir)}
+        cases = [(self.module_dir, v) for v in self.cases.values()]
+        if self.twice:
+            try:
+                return {k: {"rendered": r, "noise": sorted(map(list, n))} for k, (r, n)
+                        in zip(self.cases, render_twice(tmp, cases, **kw), strict=True)}
+            except Refused as e:
+                return dict.fromkeys(self.cases, {"refused": str(e)})
+        return {k: {"refused": str(r)} if isinstance(r, Refused) else {"rendered": r, "noise": []}
+                for k, r in zip(self.cases, render_many(tmp, cases, **kw), strict=True)}
+
+    def _load(self) -> dict:
+        if self._got is None:
+            key = self._key()
+            if CACHE is None:
+                got = self._render(Path(tempfile.mkdtemp(prefix="render-")))
+            else:
+                with open(CACHE / f"{key}.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    done = CACHE / f"{key}.json"
+                    if done.exists():
+                        got = json.loads(done.read_text(encoding="utf-8"))
+                    else:
+                        got = self._render(CACHE / key)
+                        done.write_text(json.dumps(got), encoding="utf-8")
+            self._got = got
+        return self._got
+
+    def _case(self, key: str) -> dict:
+        got = self._load()[key]
+        if "refused" in got:
+            raise Refused(got["refused"])
+        return got
+
+    def __getitem__(self, key: str) -> dict:
+        """The case's rendering. Raises Refused with terraform's errors when
+        it refuses the case."""
+        return self._case(key)["rendered"]
+
+    def noise(self, key: str) -> set[tuple]:
+        assert self.twice, "rendered once: no noise to give"
+        return {tuple(p) for p in self._case(key)["noise"]}
+
+    def __iter__(self):
+        return iter(self.cases)
+
+    def __len__(self) -> int:
+        return len(self.cases)
 
 
 def _empty(value) -> bool:
@@ -347,11 +496,9 @@ def render_edited(tmp: Path, name: str, variables: dict, edits: list[tuple[str, 
 def off_versus_baseline(tmp: Path, name: str, variables: dict, current: dict | None = None) -> list[str]:
     """Every difference between the pinned baseline and the current module,
     both given `variables`; the current one also gets `current`."""
-    kw = {**MODULES[name], "plugins": plugin_dir(module(name))}
-    with ThreadPoolExecutor(2) as pool:
-        old = pool.submit(render, tmp / "old", baseline(name), variables, **kw)
-        new = pool.submit(render, tmp / "new", module(name), {**variables, **(current or {})}, **kw)
-        (old, old_noise), (new, new_noise) = old.result(), new.result()
+    (old, old_noise), (new, new_noise) = render_twice(
+        tmp, [(baseline(name), variables), (module(name), {**variables, **(current or {})})],
+        **MODULES[name], plugins=plugin_dir(module(name)))
     return diff(old, new, old_noise & new_noise)
 
 

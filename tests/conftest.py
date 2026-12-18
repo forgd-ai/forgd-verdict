@@ -184,6 +184,20 @@ def _timings_csv_in_tmp(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _shared_render_cache(tmp_path_factory):
+    """terraform_render.Renders results, in a directory the xdist workers of
+    one run share: each worker's basetemp is a child of the run's."""
+    import terraform_render
+
+    base = tmp_path_factory.getbasetemp()
+    root = (base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base) / "renders"
+    root.mkdir(exist_ok=True)
+    terraform_render.CACHE = root
+    yield
+    terraform_render.CACHE = None
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolate_the_spool(tmp_path_factory):
     """Never write to the developer's real spool.
 
