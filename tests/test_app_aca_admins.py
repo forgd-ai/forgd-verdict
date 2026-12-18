@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,7 @@ import terraform_render
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from hcl_text import _attr, _blocks, _walk
-from test_app_aca import MODULE, REQUIRED, _flat, _top, requires_terraform, terraform
+from test_app_aca import MODULE, REQUIRED, _flat, _top, requires_terraform
 from test_app_aca import ON as CONNECTOR_ON
 
 from forgd_verdict.overrides_signing import encode
@@ -89,23 +88,70 @@ def _preconditions() -> list[tuple[str, str]]:
     return out
 
 
-def _run(root: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([terraform, f"-chdir={root}", *args, "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+# Every provider-free evaluation a test below reads, planned in one `terraform test`.
+EVALS = terraform_render.Evaluations("app-aca-admins", command="plan")
 
 
-def _evaluate(root: Path, exprs: dict[str, str], **variables) -> dict:
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
-    (root / "main.tf").write_text("".join(
-        f'output "{n}" {{\n  sensitive = true\n  value = {e}\n}}\n' for n, e in exprs.items()), encoding="utf-8")
-    (root / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    assert _run(root, "init", "-input=false").returncode == 0
-    out = _run(root, "apply", "-auto-approve", "-input=false")
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={root}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+def _evaluate(exprs: dict[str, str], **variables) -> str:
+    """The key in EVALS of each expression's value, over the module's
+    variables.tf with the required variables and `variables`."""
+    main = "".join(f'output "{n}" {{\n  sensitive = true\n  value = {e}\n}}\n' for n, e in exprs.items())
+    return EVALS.add({"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main},
+                     **{**REQUIRED, **variables})
+
+
+def accepted(evals: terraform_render.Evaluations, key: str) -> None:
+    errors = evals.refused(key)
+    assert errors is None, errors
+
+
+def refused(evals: terraform_render.Evaluations, key: str) -> str:
+    """Terraform's errors for the case, on one line."""
+    errors = evals.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return _flat(errors)
+
+
+class EditedRenders(terraform_render.Batch):
+    """Cases of module `name`, each a list of edits to its main.tf and the
+    variables to render the edited copy with, rendered together in one
+    `terraform test`; reading a key gives that case's rendering. An edit is
+    (now, then, first): `now` replaced by `then` once, where `now` must
+    occur exactly once, or with `first` at its first occurrence. The edits
+    are checked when a case is added."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.module_dir = terraform_render.module(name)
+
+    def _edit(self, edits) -> str:
+        main = (self.module_dir / "main.tf").read_text(encoding="utf-8")
+        for now, then, first in edits:
+            assert (now in main) if first else main.count(now) == 1, now
+            main = main.replace(now, then, 1)
+        return main
+
+    def add(self, edits: list[tuple[str, str, bool]], **variables) -> str:
+        """The key of the module with `edits`, rendered with `variables`."""
+        self._edit(edits)
+        return self._register([[list(e) for e in edits], variables])
+
+    def _fingerprint(self) -> object:
+        return {f.name: f.read_text(encoding="utf-8") for f in sorted(self.module_dir.glob("*.tf"))}
+
+    def _compute(self, tmp: Path) -> dict:
+        cases = []
+        for i, (edits, variables) in enumerate(self.cases.values()):
+            src = tmp / "modules" / f"case{i}"
+            src.mkdir(parents=True)
+            for f in self.module_dir.glob("*.tf"):
+                shutil.copy(f, src / f.name)
+            (src / "main.tf").write_text(self._edit(edits), encoding="utf-8")
+            cases.append((src, variables))
+        got = terraform_render.render_many(tmp / "render", cases, **terraform_render.MODULES[self.name],
+                                           plugins=terraform_render.plugin_dir(self.module_dir))
+        return {k: {"refused": str(r)} if isinstance(r, terraform_render.Refused) else {"got": r}
+                for k, r in zip(self.cases, got, strict=True)}
 
 
 # --- off -------------------------------------------------------------------------
@@ -158,20 +204,24 @@ def _expressions() -> dict[str, str]:
     }
 
 
+DASHBOARD_OFF = {False: _evaluate(_expressions()),
+                 True: _evaluate(_expressions(), **{k: v for k, v in ON.items() if k != "dashboard_admins_enabled"})}
+DASHBOARD_ON = _evaluate(_expressions(), **ON)
+
+
 @requires_terraform
 @pytest.mark.parametrize("left_set", [False, True], ids=["unset", "control-values-left-set"])
-def test_off_the_dashboard_is_what_it_was(tmp_path, left_set):
+def test_off_the_dashboard_is_what_it_was(left_set):
     """Off means off, including with the control values still set."""
-    extra = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"} if left_set else {}
-    got = _evaluate(tmp_path, _expressions(), **extra)
+    got = EVALS[DASHBOARD_OFF[left_set]]
     assert got == {"identity_ids": [REQUIRED["reader_identity_id"]],
                    "client_id": REQUIRED["reader_identity_client_id"], "secret": [], "env": [],
                    "signing_secret": [], "signing_env": []}, got
 
 
 @requires_terraform
-def test_on_the_dashboard_runs_as_the_control_identity(tmp_path):
-    got = _evaluate(tmp_path, _expressions(), **ON)
+def test_on_the_dashboard_runs_as_the_control_identity():
+    got = EVALS[DASHBOARD_ON]
     assert got == {"identity_ids": [REQUIRED["reader_identity_id"], ON["control_identity_id"]],
                    "client_id": ON["control_client_id"], "secret": ["admins"], "env": ["admins"],
                    "signing_secret": ["admins"], "signing_env": ["admins"]}, got
@@ -224,38 +274,30 @@ def test_the_connector_never_gets_the_control_identity():
 
 # --- the refusals, evaluated by terraform ------------------------------------------
 
-def _harness(root: Path, preconditions: list[tuple[str, str]]) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
+def _plan(preconditions: list[tuple[str, str]] | None = None, **variables) -> str:
+    """The key in EVALS of a terraform_data resource holding `preconditions`,
+    by default the dashboard's, planned with the required variables and
+    `variables`."""
     checks = "".join(
         f"    precondition {{\n      condition     = {c}\n      error_message = {m}\n    }}\n"
-        for c, m in preconditions)
-    (root / "main.tf").write_text(
-        'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n", encoding="utf-8")
-    assert _run(root, "init", "-input=false").returncode == 0
-    return root
+        for c, m in (_preconditions() if preconditions is None else preconditions))
+    main = 'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n"
+    return EVALS.add({"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main},
+                     **{**REQUIRED, **variables})
 
 
-def _plan(root: Path, **variables) -> subprocess.CompletedProcess:
-    (root / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    return _run(root, "plan", "-input=false", "-lock=false", "-refresh=false")
-
-
-@pytest.fixture(scope="module")
-def harness(tmp_path_factory):
-    return _harness(tmp_path_factory.mktemp("aca-admins"), _preconditions())
+PLANS_OFF = _plan()
+PLANS_ON = _plan(**ON)
 
 
 @requires_terraform
-def test_off_plans_with_nothing_set(harness):
-    out = _plan(harness)
-    assert out.returncode == 0, out.stderr
+def test_off_plans_with_nothing_set():
+    accepted(EVALS, PLANS_OFF)
 
 
 @requires_terraform
-def test_on_plans_with_a_control_identity_of_its_own(harness):
-    out = _plan(harness, **ON)
-    assert out.returncode == 0, out.stderr
+def test_on_plans_with_a_control_identity_of_its_own():
+    accepted(EVALS, PLANS_ON)
 
 
 REFUSALS = {
@@ -291,30 +333,31 @@ REFUSALS = {
 }
 
 
-@requires_terraform
-def test_on_plans_with_the_form_key_named_in_key_vault(harness):
-    out = _plan(harness, **{**ON, "dashboard_form_key": "",
-                            "dashboard_form_key_secret_id": "https://kv-example.vault.azure.net/secrets/form"})
-    assert out.returncode == 0, out.stderr
+FORM_KEY_IN_KEY_VAULT = _plan(**{**ON, "dashboard_form_key": "",
+                                 "dashboard_form_key_secret_id": "https://kv-example.vault.azure.net/secrets/form"})
+REFUSED = {case: _plan(**{**ON, **variables}) for case, (variables, _) in REFUSALS.items()}
+KEPT = {case: [(c, m) for c, m in _preconditions() if fragment not in m]
+        for case, (_, fragment) in REFUSALS.items()}
+WITHOUT_ITS_OWN = {case: _plan(KEPT[case], **{**ON, **variables}) for case, (variables, _) in REFUSALS.items()}
 
 
 @requires_terraform
-@pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_fires(harness, case):
-    variables, fragment = REFUSALS[case]
-    out = _plan(harness, **{**ON, **variables})
-    assert out.returncode != 0, out.stdout
-    assert fragment in _flat(out.stderr), out.stderr
+def test_on_plans_with_the_form_key_named_in_key_vault():
+    accepted(EVALS, FORM_KEY_IN_KEY_VAULT)
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_is_its_own_precondition(tmp_path, case):
-    variables, fragment = REFUSALS[case]
-    kept = [(c, m) for c, m in _preconditions() if fragment not in m]
-    assert len(kept) == len(_preconditions()) - (2 if case == "no writer identities" else 1), case
-    out = _plan(_harness(tmp_path, kept), **{**ON, **variables})
-    assert out.returncode == 0, out.stderr
+def test_each_refusal_fires(case):
+    _, fragment = REFUSALS[case]
+    assert fragment in refused(EVALS, REFUSED[case])
+
+
+@requires_terraform
+@pytest.mark.parametrize("case", sorted(REFUSALS))
+def test_each_refusal_is_its_own_precondition(case):
+    assert len(KEPT[case]) == len(_preconditions()) - (2 if case == "no writer identities" else 1), case
+    accepted(EVALS, WITHOUT_ITS_OWN[case])
 
 
 # --- the validations, evaluated by terraform ---------------------------------------
@@ -347,21 +390,23 @@ INVALID = {
 }
 
 
+ADMITTED = {case: _plan(**{**ON, **variables}) for case, variables in VALID.items()}
+INVALIDATED = {case: _plan(**{**ON, **variables}) for case, (variables, _) in INVALID.items()}
+
+
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(VALID))
-def test_each_validation_admits(harness, case):
-    out = _plan(harness, **{**ON, **VALID[case]})
-    assert out.returncode == 0, out.stderr
+def test_each_validation_admits(case):
+    accepted(EVALS, ADMITTED[case])
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(INVALID))
-def test_each_validation_refuses(harness, case):
+def test_each_validation_refuses(case):
     """Mutation: drop a validation, or loosen its pattern."""
-    variables, fragment = INVALID[case]
-    out = _plan(harness, **{**ON, **variables})
-    assert out.returncode != 0, out.stdout
-    assert "Invalid value for variable" in out.stderr and fragment in _flat(out.stderr), out.stderr
+    _, fragment = INVALID[case]
+    errors = refused(EVALS, INVALIDATED[case])
+    assert "Invalid value for variable" in errors and fragment in errors, errors
 
 
 # --- FORGD_OVERRIDES_ENABLED, over the full rendering -------------------------------
@@ -395,6 +440,21 @@ LEFT_SET = {k: v for k, v in RENDER_ON.items() if k != "dashboard_admins_enabled
 RENDERED = terraform_render.Renders("app-aca", RENDER)
 ADMINS_ON = RENDERED.add(**RENDER_ON)
 OFF = {False: RENDERED.add(), True: RENDERED.add(**LEFT_SET)}
+# The pinned baseline and the current module, each rendered twice to find
+# what a mock left random.
+BASELINE = terraform_render.Renders("app-aca", RENDER, module_dir=terraform_render.baseline("app-aca"), twice=True)
+CURRENT = terraform_render.Renders("app-aca", RENDER, twice=True)
+VERSUS_BASELINE = {left_set: (BASELINE.add(), CURRENT.add(**(LEFT_SET if left_set else {})))
+                   for left_set in (False, True)}
+ON_VERSUS_BASELINE = (BASELINE.add(), CURRENT.add(**RENDER_ON))
+
+
+def versus_baseline(baseline: terraform_render.Renders, current: terraform_render.Renders,
+                    keys: tuple[str, str]) -> list[str]:
+    """Every difference between the baseline's case and the current one's,
+    outside paths random in both."""
+    old, new = keys
+    return terraform_render.diff(baseline[old], current[new], baseline.noise(old) & current.noise(new))
 
 
 def _containers(rendered: dict) -> dict[str, dict]:
@@ -438,14 +498,13 @@ OTEL_TOKEN_SECRET_PER_ORG = [
 
 @requires_terraform
 @pytest.mark.parametrize("left_set", [False, True], ids=["unset", "control-values-left-set"])
-def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_path, left_set):
+def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left_set):
     """Every resource, rendered in full, equals the pinned baseline's rendering
     of the same variables, apart from OTEL_TOKEN_SECRET_PER_ORG.
 
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
-    current = LEFT_SET if left_set else {}
-    assert terraform_render.off_versus_baseline(tmp_path, "app-aca", RENDER, current) == OTEL_TOKEN_SECRET_PER_ORG
+    assert versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[left_set]) == OTEL_TOKEN_SECRET_PER_ORG
     rendered = RENDERED[OFF[left_set]]
     assert _containers(rendered)
     for name in (ENABLED, WRITER_ROLES, VERIFY_KEY, SIGNING_KEY, SIGNING_SECRET):
@@ -453,9 +512,9 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_
 
 
 @requires_terraform
-def test_on_the_baseline_comparison_sees_the_variable(tmp_path):
+def test_on_the_baseline_comparison_sees_the_variable():
     """The comparison above can see the change."""
-    found = terraform_render.off_versus_baseline(tmp_path, "app-aca", RENDER, RENDER_ON)
+    found = versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
     for name in (ENABLED, WRITER_ROLES, VERIFY_KEY, SIGNING_KEY, SIGNING_SECRET):
         assert any(name in d for d in found), (name, found)
 
@@ -468,6 +527,9 @@ ACA_EDIT = ('FORGD_OVERRIDES_WRITER_ROLES = join(",", local.overrides_writer_rol
             'FORGD_OVERRIDES_WRITER_ROLES = "verdict,collector,intake,ingest"')
 # Ingest on an identity of its own.
 ACA_INGEST_OWN = ("ingest = var.identity_id }", "ingest = var.reader_identity_id }")
+EDITED = EditedRenders("app-aca")
+INGEST_OWN = EDITED.add([(*ACA_INGEST_OWN, False)], **{**RENDER, **RENDER_ON})
+ALWAYS_INTAKE = EDITED.add([(*ACA_EDIT, False)], **{**RENDER, **RENDER_ON})
 
 
 def expected_writer_roles(deployed: set[str], identity: dict[str, str] | None = None) -> str:
@@ -520,11 +582,10 @@ def test_on_every_container_has_the_writer_roles_the_module_deploys():
 
 
 @requires_terraform
-def test_ingest_on_an_identity_of_its_own_is_listed(tmp_path):
+def test_ingest_on_an_identity_of_its_own_is_listed():
     """The list follows writer_identity, which the writer apps' identity
     blocks use."""
-    envs = _envs(terraform_render.render_edited(tmp_path, "app-aca", {**RENDER, **RENDER_ON},
-                                                [ACA_INGEST_OWN]))
+    envs = _envs(EDITED[INGEST_OWN])
     assert {e[WRITER_ROLES] for e in envs.values()} == {"verdict,ingest"}
     assert writer_roles_problems(envs, {"ingest": "own"}) == []
 
@@ -540,9 +601,9 @@ def test_each_writer_app_runs_as_its_writer_identity():
 
 
 @requires_terraform
-def test_a_writer_roles_list_that_always_names_intake_is_caught(tmp_path):
+def test_a_writer_roles_list_that_always_names_intake_is_caught():
     """The check above fails on a module that lists an intake it does not deploy."""
-    envs = _envs(terraform_render.render_edited(tmp_path, "app-aca", {**RENDER, **RENDER_ON}, [ACA_EDIT]))
+    envs = _envs(EDITED[ALWAYS_INTAKE])
     assert {e[WRITER_ROLES] for e in envs.values()} == {"verdict,collector,intake,ingest"}
     assert len(writer_roles_problems(envs)) == len(envs)
 

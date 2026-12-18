@@ -14,9 +14,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
-from pathlib import Path
 
 import pytest
 import terraform_render
@@ -33,7 +30,6 @@ from test_app_ecs import (
     _files,
     _resources,
     requires_terraform,
-    terraform,
 )
 from test_app_ecs import ON as CONNECTOR_ON
 
@@ -171,9 +167,21 @@ def _dashboard_exprs(main: str) -> str:
     return f'output "dash_role" {{\n  value = {role}\n}}\noutput "dash_defs" {{\n  value = {defs}\n}}\n'
 
 
-def _evaluate(root: Path, files: dict[str, str], **variables) -> dict:
+# Every provider-free evaluation a test below reads, planned in one `terraform test`.
+EVALS = terraform_render.Evaluations("app-ecs-admins", command="plan")
+
+
+def _evaluate(files: dict[str, str], **variables) -> str:
+    """The key in EVALS of aca._evaluation of `files`, with the dashboard
+    task's role and container definitions as outputs."""
     files = {**files, "outputs.tf": files["outputs.tf"] + _dashboard_exprs(files["main.tf"])}
-    return aca._evaluate(root, files, required=REQUIRED, ref=REF, **variables)
+    module, given = aca._evaluation(files, required=REQUIRED, ref=REF, **variables)
+    return EVALS.add(module, **given)
+
+
+def _evaluated(key: str) -> dict:
+    """The case's outputs that are not null."""
+    return {n: v for n, v in EVALS[key].items() if v is not None}
 
 
 # --- off -------------------------------------------------------------------------
@@ -214,13 +222,20 @@ def test_only_the_dashboard_and_the_release_read_an_admin_setting():
     assert sorted(n for n, b in outputs.items() if ADMIN_REF.search(b)) == ["ci_release"]
 
 
+def _off_extra(connector: bool) -> dict:
+    return {"org_ids": {"prod": "00000000-0000-0000-0000-00000000000b"}, "metrics_token_secret_arn": ARN + "metrics-AbCdEf",
+            **(CONNECTOR_ON if connector else {})}
+
+
+OFF_VERSUS_LEFT_OUT = {connector: (_evaluate(_files(), **_off_extra(connector)),
+                                   _evaluate(_left_out(), **_off_extra(connector)))
+                       for connector in (False, True)}
+
+
 @requires_terraform
 @pytest.mark.parametrize("connector", [False, True])
-def test_off_evaluates_exactly_as_the_module_with_admins_left_out(tmp_path, connector):
-    extra = {"org_ids": {"prod": "00000000-0000-0000-0000-00000000000b"}, "metrics_token_secret_arn": ARN + "metrics-AbCdEf",
-             **(CONNECTOR_ON if connector else {})}
-    got = _evaluate(tmp_path / "off", _files(), **extra)
-    before = _evaluate(tmp_path / "left-out", _left_out(), **extra)
+def test_off_evaluates_exactly_as_the_module_with_admins_left_out(connector):
+    got, before = (_evaluated(k) for k in OFF_VERSUS_LEFT_OUT[connector])
     # writer_identity only names var.writer_role_arn; the resources compare
     # below shows every task role is unchanged.
     admins_only = ("dashboard_secrets", "overrides_env", "writer_identity", "writer_order",
@@ -240,10 +255,13 @@ def test_off_evaluates_exactly_as_the_module_with_admins_left_out(tmp_path, conn
 
 # --- on -----------------------------------------------------------------------------
 
+EVALUATED_ON = _evaluate(_files(), **ON)
+EVALUATED_OFF = _evaluate(_files())
+
+
 @requires_terraform
-def test_on_the_dashboard_runs_as_the_control_role_with_the_form_key(tmp_path):
-    got = _evaluate(tmp_path / "on", _files(), **ON)
-    before = _evaluate(tmp_path / "off", _files())
+def test_on_the_dashboard_runs_as_the_control_role_with_the_form_key():
+    got, before = _evaluated(EVALUATED_ON), _evaluated(EVALUATED_OFF)
     assert got["o_dash_role"] == CONTROL
     [defs] = json.loads(got["o_dash_defs"])
     assert defs["secrets"] == [{"name": "FORGD_DASHBOARD_FORM_KEY", "valueFrom": FORM_KEY},
@@ -296,36 +314,25 @@ def _preconditions() -> list[tuple[str, str]]:
     return out
 
 
-def _harness(root: Path, preconditions: list[tuple[str, str]]) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copy(MODULE / "variables.tf", root / "variables.tf")
+def _plan(preconditions: list[tuple[str, str]] | None = None, **variables) -> str:
+    """The key in EVALS of a terraform_data resource holding `preconditions`,
+    by default the dashboard task's, planned with the required variables
+    and `variables`."""
     checks = "".join(
         f"    precondition {{\n      condition     = {c}\n      error_message = {m}\n    }}\n"
-        for c, m in preconditions)
-    (root / "main.tf").write_text(
-        'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n", encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={root}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return root
+        for c, m in (_preconditions() if preconditions is None else preconditions))
+    main = 'resource "terraform_data" "dashboard" {\n  lifecycle {\n' + checks + "  }\n}\n"
+    return EVALS.add({"variables.tf": (MODULE / "variables.tf").read_text(encoding="utf-8"), "main.tf": main},
+                     **{**REQUIRED, **variables})
 
 
-def _plan(root: Path, **variables) -> subprocess.CompletedProcess:
-    (root / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    return subprocess.run([terraform, f"-chdir={root}", "plan", "-input=false", "-no-color",
-                           "-lock=false", "-refresh=false"], capture_output=True, text=True, timeout=120)
-
-
-@pytest.fixture(scope="module")
-def harness(tmp_path_factory):
-    return _harness(tmp_path_factory.mktemp("ecs-admins"), _preconditions())
+PLANS = {"off": _plan(), "on": _plan(**ON)}
 
 
 @requires_terraform
-@pytest.mark.parametrize("variables", [{}, ON], ids=["off", "on"])
-def test_plans_off_with_nothing_set_and_on_with_a_role_of_its_own(harness, variables):
-    out = _plan(harness, **variables)
-    assert out.returncode == 0, out.stderr
+@pytest.mark.parametrize("variables", list(PLANS))
+def test_plans_off_with_nothing_set_and_on_with_a_role_of_its_own(variables):
+    aca_admins.accepted(EVALS, PLANS[variables])
 
 
 REFUSALS = {
@@ -342,37 +349,39 @@ REFUSALS = {
 }
 
 
-@requires_terraform
-@pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_fires(harness, case):
-    variables, fragment = REFUSALS[case]
-    out = _plan(harness, **{**ON, **variables})
-    assert out.returncode != 0, out.stdout
-    assert fragment in aca._flat(out.stderr), out.stderr
+REFUSED = {case: _plan(**{**ON, **variables}) for case, (variables, _) in REFUSALS.items()}
+KEPT = {case: [(c, m) for c, m in _preconditions() if fragment not in m]
+        for case, (_, fragment) in REFUSALS.items()}
+WITHOUT_ITS_OWN = {case: _plan(KEPT[case], **{**ON, **variables}) for case, (variables, _) in REFUSALS.items()}
 
 
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_each_refusal_is_its_own_precondition(tmp_path, case):
-    variables, fragment = REFUSALS[case]
-    kept = [(c, m) for c, m in _preconditions() if fragment not in m]
-    assert len(kept) == 6, case
-    out = _plan(_harness(tmp_path, kept), **{**ON, **variables})
-    assert out.returncode == 0, out.stderr
+def test_each_refusal_fires(case):
+    _, fragment = REFUSALS[case]
+    assert fragment in aca_admins.refused(EVALS, REFUSED[case])
 
 
 @requires_terraform
-def test_a_form_key_that_is_not_a_full_secret_arn_is_refused(harness):
-    out = _plan(harness, **{**ON, "dashboard_form_key_secret_arn": ARN + "form-key"})
-    assert out.returncode != 0 and "full Secrets Manager secret ARN" in aca._flat(out.stderr), out.stderr
+@pytest.mark.parametrize("case", sorted(REFUSALS))
+def test_each_refusal_is_its_own_precondition(case):
+    assert len(KEPT[case]) == 6, case
+    aca_admins.accepted(EVALS, WITHOUT_ITS_OWN[case])
+
+
+PARTIAL_FORM_KEY = _plan(**{**ON, "dashboard_form_key_secret_arn": ARN + "form-key"})
+PARTIAL_SIGNING_KEY = _plan(**{**ON, "dashboard_signing_key_secret_arn": ARN + "signing-key"})
 
 
 @requires_terraform
-def test_a_signing_key_that_is_not_a_full_secret_arn_is_refused(harness):
-    out = _plan(harness, **{**ON, "dashboard_signing_key_secret_arn": ARN + "signing-key"})
-    assert out.returncode != 0, out.stdout
+def test_a_form_key_that_is_not_a_full_secret_arn_is_refused():
+    assert "full Secrets Manager secret ARN" in aca_admins.refused(EVALS, PARTIAL_FORM_KEY)
+
+
+@requires_terraform
+def test_a_signing_key_that_is_not_a_full_secret_arn_is_refused():
     assert "dashboard_signing_key_secret_arn must be empty or a full Secrets Manager secret ARN" in \
-        aca._flat(out.stderr), out.stderr
+        aca_admins.refused(EVALS, PARTIAL_SIGNING_KEY)
 
 
 BAD_VERIFY_KEYS = {
@@ -385,12 +394,15 @@ BAD_VERIFY_KEYS = {
 }
 
 
+BAD_VERIFY_KEY_PLANS = {case: _plan(**{**ON, "overrides_verify_keys": [VERIFY_KEYS[0], key]})
+                        for case, key in BAD_VERIFY_KEYS.items()}
+
+
 @requires_terraform
 @pytest.mark.parametrize("case", sorted(BAD_VERIFY_KEYS))
-def test_a_verify_key_that_is_not_43_url_safe_characters_is_refused(harness, case):
-    out = _plan(harness, **{**ON, "overrides_verify_keys": [VERIFY_KEYS[0], BAD_VERIFY_KEYS[case]]})
-    assert out.returncode != 0, out.stdout
-    assert "Each overrides_verify_keys entry must be an Ed25519 public key" in aca._flat(out.stderr), out.stderr
+def test_a_verify_key_that_is_not_43_url_safe_characters_is_refused(case):
+    assert "Each overrides_verify_keys entry must be an Ed25519 public key" in \
+        aca_admins.refused(EVALS, BAD_VERIFY_KEY_PLANS[case])
 
 
 # --- FORGD_OVERRIDES_ENABLED, over the full rendering -------------------------------
@@ -407,6 +419,15 @@ LEFT_SET = {k: v for k, v in ON.items() if k != "dashboard_admins_enabled"}
 RENDERED = terraform_render.Renders("app-ecs")
 ALL_ON = RENDERED.add(**RENDER, **ON)
 OFF_LEFT_SET = RENDERED.add(**RENDER, **LEFT_SET)
+# The pinned baseline and the current module, each rendered twice to find
+# what a mock left random.
+BASELINE = terraform_render.Renders("app-ecs", module_dir=terraform_render.baseline("app-ecs"), twice=True)
+CURRENT = terraform_render.Renders("app-ecs", twice=True)
+VERSUS_BASELINE = {(intake, left_set): (BASELINE.add(**(RENDER if intake else NO_INTAKE)),
+                                        CURRENT.add(**(RENDER if intake else NO_INTAKE),
+                                                    **(LEFT_SET if left_set else {})))
+                   for intake in (True, False) for left_set in (False, True)}
+ON_VERSUS_BASELINE = (BASELINE.add(**RENDER), CURRENT.add(**RENDER, **ON))
 
 
 def _containers(rendered: dict) -> dict[str, dict]:
@@ -447,15 +468,13 @@ OFF = {(intake, left_set): RENDERED.add(**(RENDER if intake else NO_INTAKE), **(
 @requires_terraform
 @pytest.mark.parametrize("intake", [True, False], ids=["intake", "no-intake"])
 @pytest.mark.parametrize("left_set", [False, True], ids=["unset", "control-values-left-set"])
-def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_path, left_set, intake):
+def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left_set, intake):
     """Every resource, rendered in full, equals the pinned baseline's rendering
     of the same variables.
 
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
-    variables = RENDER if intake else NO_INTAKE
-    current = LEFT_SET if left_set else {}
-    assert terraform_render.off_versus_baseline(tmp_path, "app-ecs", variables, current) == []
+    assert aca_admins.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
     rendered = RENDERED[OFF[intake, left_set]]
     assert _containers(rendered)
     assert ENABLED not in json.dumps(rendered)
@@ -463,9 +482,9 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_
 
 
 @requires_terraform
-def test_on_the_baseline_comparison_sees_the_variable(tmp_path):
+def test_on_the_baseline_comparison_sees_the_variable():
     """The comparison above can see the change."""
-    found = terraform_render.off_versus_baseline(tmp_path, "app-ecs", RENDER, ON)
+    found = aca_admins.versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
     assert any(ENABLED in d for d in found), found
     assert any(WRITER_ROLES in d for d in found), found
 
@@ -552,21 +571,25 @@ def test_on_every_container_has_the_writer_roles_the_module_deploys(variables, k
     assert {e[WRITER_ROLES] for e in envs.values()} == {roles}
 
 
+EDITED = aca_admins.EditedRenders("app-ecs")
+ALWAYS_INTAKE = EDITED.add([(WRITER_ROLES_EXPR, '"verdict,collector,intake,ingest"', False)], **{**NO_INTAKE, **ON})
+INGEST_OWN = EDITED.add([("collector = var.writer_role_arn, ingest = var.writer_role_arn }",
+                          "collector = var.writer_role_arn, ingest = var.reader_role_arn }", False)],
+                        **{**RENDER, **ON})
+
+
 @requires_terraform
-def test_a_writer_roles_list_that_always_names_intake_is_caught(tmp_path):
+def test_a_writer_roles_list_that_always_names_intake_is_caught():
     """The check above fails on a module that lists intake whether or not it deploys it."""
-    edit = (WRITER_ROLES_EXPR, '"verdict,collector,intake,ingest"')
-    envs = _envs(terraform_render.render_edited(tmp_path, "app-ecs", {**NO_INTAKE, **ON}, [edit]))
+    envs = _envs(EDITED[ALWAYS_INTAKE])
     assert "intake" not in {e["FORGD_ROLE"] for e in envs.values()}
     assert len(aca_admins.writer_roles_problems(envs)) == len(envs)
 
 
 @requires_terraform
-def test_ingest_on_a_role_of_its_own_is_listed(tmp_path):
+def test_ingest_on_a_role_of_its_own_is_listed():
     """The list follows writer_identity, which the task definitions use."""
-    edit = ("collector = var.writer_role_arn, ingest = var.writer_role_arn }",
-            "collector = var.writer_role_arn, ingest = var.reader_role_arn }")
-    envs = _envs(terraform_render.render_edited(tmp_path, "app-ecs", {**RENDER, **ON}, [edit]))
+    envs = _envs(EDITED[INGEST_OWN])
     assert {e[WRITER_ROLES] for e in envs.values()} == {"verdict,ingest"}
     assert aca_admins.writer_roles_problems(envs, {"ingest": "own"}) == []
 

@@ -34,7 +34,6 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 import terraform_render
@@ -60,24 +59,18 @@ ACA = terraform_render.Renders("app-aca")
 CLOUDRUN = terraform_render.Renders("app-cloudrun")
 
 
-def _render_mutated(tmp: Path, name: str, variables: dict, now: str, then: str,
-                    also: tuple[tuple[str, str], ...] = ()) -> dict:
-    """Module `name` with the FIRST `now` in main.tf replaced by `then`, and
-    each (now, then) in `also`, which must occur once, replaced."""
-    src = tmp / "module"
-    src.mkdir(parents=True)
-    for f in terraform_render.module(name).glob("*.tf"):
-        shutil.copy(f, src / f.name)
-    main = (src / "main.tf").read_text(encoding="utf-8")
-    assert now in main, now
-    main = main.replace(now, then, 1)
-    for once, then_once in also:
-        assert main.count(once) == 1, once
-        main = main.replace(once, then_once)
-    (src / "main.tf").write_text(main, encoding="utf-8")
-    return terraform_render.render_once(
-        tmp / "render", src, variables, **terraform_render.MODULES[name],
-        plugins=terraform_render.plugin_dir(terraform_render.module(name)))
+# Every edited rendering a test below reads: one `terraform test` per module.
+ECS_EDITED = aca_admins.EditedRenders("app-ecs")
+ACA_EDITED = aca_admins.EditedRenders("app-aca")
+CLOUDRUN_EDITED = aca_admins.EditedRenders("app-cloudrun")
+
+
+def _mutated(edited: aca_admins.EditedRenders, variables: dict, now: str, then: str,
+             also: tuple[tuple[str, str], ...] = ()) -> str:
+    """The key in `edited` of its module with the FIRST `now` in main.tf
+    replaced by `then`, and each (now, then) in `also`, which must occur
+    once, replaced."""
+    return edited.add([(now, then, True), *((once, then_once, False) for once, then_once in also)], **variables)
 
 
 def _instances(rendered: dict, address: str) -> dict[str, dict]:
@@ -150,27 +143,29 @@ def test_ecs_gates_every_service_on_its_readiness_path(key, services, on):
     assert ecs_problems(rendered, on) == []
 
 
-@requires_terraform
-@pytest.mark.parametrize("now,then,on", [
-    ('["/livez", local.ready_path] : [local.ready_path]', '["/livez"] : ["/livez"]', True),
-    ('    healthCheck = local.container_check["dashboard"]\n', "", True),
-    ('    path                = local.ready_path', '    path                = "/livez"', False),
-    ('var.dashboard_admins_enabled ? local.container_check["verdict"] : local.livez_check["verdict"]',
-     'local.container_check["verdict"]', False),
-], ids=["container-livez", "dashboard-check-omitted", "target-group-livez", "check-unconditional"])
-def test_ecs_checker_catches_a_livez_path_or_an_omitted_check(tmp_path, now, then, on):
-    variables = {**ecs_admins.RENDER, **(ecs_admins.ON if on else {})}
-    rendered = _render_mutated(tmp_path, "app-ecs", variables, now, then)
-    assert ecs_problems(rendered, on)
+def _ecs_mutated(now: str, then: str, on: bool) -> str:
+    return _mutated(ECS_EDITED, {**ecs_admins.RENDER, **(ecs_admins.ON if on else {})}, now, then)
 
 
 @requires_terraform
-@pytest.mark.parametrize("then,on", [(t, o) for _, t, o in BACKWARDS],
-                         ids=[i for i, _, _ in BACKWARDS])
-def test_ecs_checker_catches_the_readiness_path_the_wrong_way_round(tmp_path, then, on):
-    variables = {**ecs_admins.RENDER, **(ecs_admins.ON if on else {})}
-    rendered = _render_mutated(tmp_path, "app-ecs", variables, READY_LOCAL, then)
-    assert ecs_problems(rendered, on)
+@pytest.mark.parametrize("key,on", [
+    pytest.param(_ecs_mutated(now, then, on), on, id=name) for name, now, then, on in [
+        ("container-livez", '["/livez", local.ready_path] : [local.ready_path]', '["/livez"] : ["/livez"]', True),
+        ("dashboard-check-omitted", '    healthCheck = local.container_check["dashboard"]\n', "", True),
+        ("target-group-livez", '    path                = local.ready_path', '    path                = "/livez"', False),
+        ("check-unconditional",
+         'var.dashboard_admins_enabled ? local.container_check["verdict"] : local.livez_check["verdict"]',
+         'local.container_check["verdict"]', False),
+    ]])
+def test_ecs_checker_catches_a_livez_path_or_an_omitted_check(key, on):
+    assert ecs_problems(ECS_EDITED[key], on)
+
+
+@requires_terraform
+@pytest.mark.parametrize("key,on", [pytest.param(_ecs_mutated(READY_LOCAL, then, on), on, id=name)
+                                    for name, then, on in BACKWARDS])
+def test_ecs_checker_catches_the_readiness_path_the_wrong_way_round(key, on):
+    assert ecs_problems(ECS_EDITED[key], on)
 
 
 # --- app-aca ---------------------------------------------------------------------
@@ -216,26 +211,28 @@ _ACA_READY_VERDICT = ('      dynamic "readiness_probe" {\n'
                       '          path      = local.ready_path\n        }\n      }\n')
 
 
-@requires_terraform
-@pytest.mark.parametrize("now,then,on", [
-    (_ACA_READY_DASHBOARD, _ACA_READY_DASHBOARD.replace("local.ready_path", f'"{LIVEZ}"'), True),
-    (_ACA_READY_VERDICT, "", True),
-    (_ACA_READY_VERDICT, _ACA_READY_VERDICT.replace('var.dashboard_admins_enabled ? ["admins"] : []',
-                                                    '["admins"]'), False),
-], ids=["dashboard-livez", "verdict-omitted", "verdict-unconditional"])
-def test_aca_checker_catches_a_livez_path_or_an_omitted_probe(tmp_path, now, then, on):
-    variables = {**aca_admins.RENDER, **(aca_admins.RENDER_ON if on else {})}
-    rendered = _render_mutated(tmp_path, "app-aca", variables, now, then)
-    assert aca_problems(rendered, on)
+def _aca_mutated(now: str, then: str, on: bool) -> str:
+    return _mutated(ACA_EDITED, {**aca_admins.RENDER, **(aca_admins.RENDER_ON if on else {})}, now, then)
 
 
 @requires_terraform
-@pytest.mark.parametrize("then,on", [(t, o) for _, t, o in BACKWARDS],
-                         ids=[i for i, _, _ in BACKWARDS])
-def test_aca_checker_catches_the_readiness_path_the_wrong_way_round(tmp_path, then, on):
-    variables = {**aca_admins.RENDER, **(aca_admins.RENDER_ON if on else {})}
-    rendered = _render_mutated(tmp_path, "app-aca", variables, READY_LOCAL, then)
-    assert aca_problems(rendered, on)
+@pytest.mark.parametrize("key,on", [
+    pytest.param(_aca_mutated(now, then, on), on, id=name) for name, now, then, on in [
+        ("dashboard-livez", _ACA_READY_DASHBOARD,
+         _ACA_READY_DASHBOARD.replace("local.ready_path", f'"{LIVEZ}"'), True),
+        ("verdict-omitted", _ACA_READY_VERDICT, "", True),
+        ("verdict-unconditional", _ACA_READY_VERDICT,
+         _ACA_READY_VERDICT.replace('var.dashboard_admins_enabled ? ["admins"] : []', '["admins"]'), False),
+    ]])
+def test_aca_checker_catches_a_livez_path_or_an_omitted_probe(key, on):
+    assert aca_problems(ACA_EDITED[key], on)
+
+
+@requires_terraform
+@pytest.mark.parametrize("key,on", [pytest.param(_aca_mutated(READY_LOCAL, then, on), on, id=name)
+                                    for name, then, on in BACKWARDS])
+def test_aca_checker_catches_the_readiness_path_the_wrong_way_round(key, on):
+    assert aca_problems(ACA_EDITED[key], on)
 
 
 # --- app-cloudrun ----------------------------------------------------------------
@@ -278,30 +275,32 @@ _CLOUDRUN_IAP_REFUSAL = ("      condition     = !var.dashboard_admins_enabled\n"
                          "      condition     = var.dashboard_admins_enabled == var.dashboard_admins_enabled\n")
 
 
-def _cloudrun_on(tmp_path, edits=()):
-    return terraform_render.render_edited(
-        tmp_path, "app-cloudrun", {**cloudrun_admins.RENDER, **cloudrun_admins.ON},
-        [_CLOUDRUN_IAP_REFUSAL, *edits])
+def _cloudrun_on(edits=()) -> str:
+    """The key in CLOUDRUN_EDITED of the module with admins on, its IAP
+    refusal lifted and each (now, then) in `edits`, which must occur once,
+    replaced."""
+    return CLOUDRUN_EDITED.add([(now, then, False) for now, then in [_CLOUDRUN_IAP_REFUSAL, *edits]],
+                               **{**cloudrun_admins.RENDER, **cloudrun_admins.ON})
+
+
+CLOUDRUN_ON = _cloudrun_on()
 
 
 @requires_terraform
-def test_cloudrun_on_gates_every_service_on_readyz(tmp_path):
-    rendered = _cloudrun_on(tmp_path)
+def test_cloudrun_on_gates_every_service_on_readyz():
+    rendered = CLOUDRUN_EDITED[CLOUDRUN_ON]
     assert set(_by_name(rendered, "google_cloud_run_v2_service")) == {
         "verdict", "collector", "dashboard", "intake", "connector"}
     assert cloudrun_problems(rendered, on=True) == []
 
 
 @requires_terraform
-@pytest.mark.parametrize("then,on", [(t, o) for _, t, o in BACKWARDS],
-                         ids=[i for i, _, _ in BACKWARDS])
-def test_cloudrun_checker_catches_the_readiness_path_the_wrong_way_round(tmp_path, then, on):
-    if on:
-        rendered = _cloudrun_on(tmp_path, [(READY_LOCAL, then)])
-    else:
-        rendered = _render_mutated(tmp_path, "app-cloudrun", cloudrun_admins.RENDER,
-                                   READY_LOCAL, then)
-    assert cloudrun_problems(rendered, on)
+@pytest.mark.parametrize("key,on", [
+    pytest.param(_cloudrun_on([(READY_LOCAL, then)]) if on
+                 else _mutated(CLOUDRUN_EDITED, cloudrun_admins.RENDER, READY_LOCAL, then), on, id=name)
+    for name, then, on in BACKWARDS])
+def test_cloudrun_checker_catches_the_readiness_path_the_wrong_way_round(key, on):
+    assert cloudrun_problems(CLOUDRUN_EDITED[key], on)
 
 
 _CLOUDRUN_READY = ('      dynamic "readiness_probe" {\n'
@@ -312,18 +311,21 @@ _CLOUDRUN_READY_ALL = (_CLOUDRUN_READY + "          period_seconds    = 10\n    
                        "          failure_threshold = 3\n        }\n      }\n")
 
 
+def _cloudrun_mutated(now: str, then: str, on: bool) -> str:
+    return _mutated(CLOUDRUN_EDITED, {**cloudrun_admins.RENDER, **(cloudrun_admins.ON if on else {})}, now, then,
+                    (_CLOUDRUN_IAP_REFUSAL,) if on else ())
+
+
 @requires_terraform
-@pytest.mark.parametrize("now,then,on", [
-    (_CLOUDRUN_READY, _CLOUDRUN_READY.replace("local.ready_path", f'"{LIVEZ}"'), True),
-    (_CLOUDRUN_READY_ALL, "", True),
-    (_CLOUDRUN_READY, _CLOUDRUN_READY.replace('var.dashboard_admins_enabled ? ["admins"] : []',
-                                              '["admins"]'), False),
-], ids=["readiness-livez", "readiness-omitted", "readiness-unconditional"])
-def test_cloudrun_checker_catches_a_livez_path_or_an_omitted_probe(tmp_path, now, then, on):
-    variables = {**cloudrun_admins.RENDER, **(cloudrun_admins.ON if on else {})}
-    rendered = _render_mutated(tmp_path, "app-cloudrun", variables, now, then,
-                               (_CLOUDRUN_IAP_REFUSAL,) if on else ())
-    assert cloudrun_problems(rendered, on)
+@pytest.mark.parametrize("key,on", [
+    pytest.param(_cloudrun_mutated(now, then, on), on, id=name) for name, now, then, on in [
+        ("readiness-livez", _CLOUDRUN_READY, _CLOUDRUN_READY.replace("local.ready_path", f'"{LIVEZ}"'), True),
+        ("readiness-omitted", _CLOUDRUN_READY_ALL, "", True),
+        ("readiness-unconditional", _CLOUDRUN_READY,
+         _CLOUDRUN_READY.replace('var.dashboard_admins_enabled ? ["admins"] : []', '["admins"]'), False),
+    ]])
+def test_cloudrun_checker_catches_a_livez_path_or_an_omitted_probe(key, on):
+    assert cloudrun_problems(CLOUDRUN_EDITED[key], on)
 
 
 # --- Helm ------------------------------------------------------------------------
