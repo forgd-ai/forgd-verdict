@@ -14,7 +14,7 @@ import time
 
 import pytest
 from conftest import DETECTORS, OVERRIDES_KEY
-from test_dashboard_admin import (
+from dashboard_admin_fixtures import (
     AUDIENCE,
     HEADER,
     ISSUER,

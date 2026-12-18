@@ -12,7 +12,7 @@ import logging
 
 import pytest
 from conftest import FAKE_AWS_KEY, FAKE_GITHUB_TOKEN, ASGIClient
-from test_dashboard_admin import auth, pem, store  # noqa: F401 - fixtures
+from dashboard_admin_fixtures import auth, pem, store  # noqa: F401 - fixtures
 
 from forgd_verdict.models import pseudonym
 from forgd_verdict.policy import Policy, load_policy
@@ -586,7 +586,7 @@ def test_sink_a_non_int_status_attribute_is_not_logged(caplog):
 
 async def test_dashboard_admin_a_sec_fetch_site_value_is_not_logged(
         tmp_path, caplog, watch, store, auth, pem):  # noqa: F811
-    from test_dashboard_admin import _app, _call, _form, _headers
+    from dashboard_admin_fixtures import _app, _call, _form, _headers
 
     from forgd_verdict.overrides import ACTION_SET, KEY_MODE
 

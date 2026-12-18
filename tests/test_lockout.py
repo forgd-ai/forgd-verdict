@@ -493,7 +493,7 @@ jwt = pytest.importorskip("jwt", reason="needs forgd-verdict[dashboard]")
 
 
 def _dashboard(store, auth, roles):
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
 
     from forgd_verdict.dashboard.app import Dashboard
 
@@ -505,7 +505,7 @@ def _dashboard(store, auth, roles):
 
 @pytest.fixture
 def auth_pem(monkeypatch):
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -535,7 +535,7 @@ def auth_pem(monkeypatch):
 
 async def test_mutation_admin_actions_are_refused_until_every_writer_reports(
         tmp_path, enabled, signing_env, auth_pem, caplog):
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
 
     auth, pem = auth_pem
     store = CloudStore(tmp_path / "s")
@@ -566,7 +566,7 @@ async def test_mutation_admin_actions_are_refused_until_every_writer_reports(
 
 async def test_the_dashboard_refuses_without_the_expected_roles(tmp_path, enabled, auth_pem,
                                                                  monkeypatch):
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
 
     from forgd_verdict.dashboard.app import Dashboard
 
@@ -1000,7 +1000,7 @@ def test_the_dashboard_fallback_fleet_check_uses_the_readers_verify_keys(tmp_pat
                                                                         auth_pem):
     """A Dashboard given a reader without its own fleet check builds one.
     Mutation: build it without the reader's verify keys."""
-    import test_dashboard_admin as t
+    import dashboard_admin_fixtures as t
 
     from forgd_verdict.dashboard.app import Dashboard
 

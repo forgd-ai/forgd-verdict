@@ -263,7 +263,7 @@ async def test_without_the_control_identity_no_service_touches_the_object(
 async def test_off_the_dashboard_never_touches_the_object(off, seeded, touched, tmp_path,
                                                           monkeypatch):
     """Mutation: drop the enabled_in test from the dashboard's create_app."""
-    from test_dashboard_admin import _call
+    from dashboard_admin_fixtures import _call
 
     from forgd_verdict.dashboard.app import create_app
 

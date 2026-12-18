@@ -6,7 +6,7 @@ import base64
 import re
 
 import pytest
-from test_dashboard_admin import HEADER, _app, _call, _init, _token, auth, pem  # noqa: F401
+from dashboard_admin_fixtures import HEADER, _app, _call, _init, _token, auth, pem  # noqa: F401
 from test_org_screening import ORG_ID, ORGS, _policy_file, _raw_in, org_env, store  # noqa: F401
 
 from forgd_verdict.store import VerdictRecord
