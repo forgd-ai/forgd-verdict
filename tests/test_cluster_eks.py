@@ -95,10 +95,13 @@ def _output_expr(name: str) -> str:
     return m.group(1)
 
 
-def _evaluate(tmp_path: Path, exprs: dict[str, str] | list[str], **variables) -> dict:
-    """Each expression's value, computed by terraform with the module's
-    variables.tf and the locals the expressions read. A list names outputs
-    and evaluates their `value`.
+EVALS = terraform_render.Evaluations("cluster-eks")
+
+
+def _evaluate(exprs: dict[str, str] | list[str], **variables) -> str:
+    """The key in EVALS of each expression's value, computed by terraform
+    with the module's variables.tf and the locals the expressions read. A
+    list names outputs and evaluates their `value`.
 
     No provider is involved, so this runs without AWS: the data sources in
     DATA_STUBS become literals, and any other reference to a resource or
@@ -118,31 +121,22 @@ def _evaluate(tmp_path: Path, exprs: dict[str, str] | list[str], **variables) ->
                     expr = expr.replace(ref, literal)
                 needed[name] = expr
                 pending.append(expr)
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        "locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
-        + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()),
-        encoding="utf-8",
-    )
-    out = _apply(tmp_path, **variables)
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+    main = ("locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
+            + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()))
+    return EVALS.add({"variables.tf": _text(VARIABLES), "main.tf": main}, **{**REQUIRED, **variables})
 
 
-def _apply(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    """`terraform apply` in `tmp_path` with the module's required variables
-    and `variables`. Copies variables.tf there if nothing has, so a call
-    with no outputs checks the variables' validations and nothing else."""
-    if not (tmp_path / "variables.tf").exists():
-        shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return subprocess.run([terraform, f"-chdir={tmp_path}", "apply", "-auto-approve", "-input=false", "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+def _apply(**variables) -> str:
+    """The key in EVALS of the module's variables.tf alone, given the
+    required variables and `variables`: it checks the variables'
+    validations and nothing else."""
+    return EVALS.add({"variables.tf": _text(VARIABLES)}, **{**REQUIRED, **variables})
+
+
+def _refused(key: str) -> str:
+    errors = EVALS.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return " ".join(errors.split())
 
 
 REQUIRED = {"cluster_name": "c", "vpc_id": "vpc-0", "subnet_ids": ["subnet-0", "subnet-1"],
@@ -240,20 +234,24 @@ def test_public_access_with_no_cidrs_is_refused_at_plan_time():
         _cluster(), "precondition")
 
 
-@requires_terraform
-@pytest.mark.parametrize("cidr", ["0.0.0.0/0", "::/0", "10.0.0.0/0", "0::0/0"])
-def test_the_private_endpoint_cannot_be_opened_to_everyone(tmp_path, cidr):
-    out = _apply(tmp_path, api_allowed_cidrs=["10.0.0.0/8", cidr])
-    assert out.returncode != 0
-    assert "may not contain a /0" in " ".join(out.stderr.split()), out.stderr
+OPEN_TO_ALL = {cidr: _apply(api_allowed_cidrs=["10.0.0.0/8", cidr])
+               for cidr in ["0.0.0.0/0", "::/0", "10.0.0.0/0", "0::0/0"]}
 
 
 @requires_terraform
-def test_listed_ranges_may_reach_the_private_endpoint(tmp_path):
+@pytest.mark.parametrize("cidr", list(OPEN_TO_ALL))
+def test_the_private_endpoint_cannot_be_opened_to_everyone(cidr):
+    assert "may not contain a /0" in _refused(OPEN_TO_ALL[cidr])
+
+
+LISTED_RANGES = _apply(api_allowed_cidrs=["10.0.0.0/8", "192.168.1.1/32", "fd00::/8"],
+                       api_allowed_security_group_ids=["sg-0123abcd"])
+
+
+@requires_terraform
+def test_listed_ranges_may_reach_the_private_endpoint():
     """The /0 check refuses only a /0."""
-    out = _apply(tmp_path, api_allowed_cidrs=["10.0.0.0/8", "192.168.1.1/32", "fd00::/8"],
-                 api_allowed_security_group_ids=["sg-0123abcd"])
-    assert out.returncode == 0, out.stderr
+    assert EVALS.refused(LISTED_RANGES) is None, EVALS.refused(LISTED_RANGES)
 
 
 def test_the_private_endpoint_admits_only_the_listed_callers_on_443():
@@ -309,34 +307,38 @@ def test_listed_admins_get_the_cluster_admin_policy_and_nothing_wider():
     assert _attr(_variables()["cluster_admin_principal_arns"], "default") == "[]"
 
 
+BAD_ADMINS = {arn: _apply(cluster_admin_principal_arns=["arn:aws:iam::123456789012:role/Admin", arn])
+              for arn in ["arn:aws:sts::123456789012:assumed-role/Admin/alice",
+                          "arn:aws:iam::123456789012:group/admins", "Admin"]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("arn", [
-    "arn:aws:sts::123456789012:assumed-role/Admin/alice",
-    "arn:aws:iam::123456789012:group/admins",
-    "Admin",
-])
-def test_an_admin_must_be_an_iam_role_or_user(tmp_path, arn):
+@pytest.mark.parametrize("arn", list(BAD_ADMINS))
+def test_an_admin_must_be_an_iam_role_or_user(arn):
     """EKS keys an access entry on the role, not a session of it."""
-    out = _apply(tmp_path, cluster_admin_principal_arns=["arn:aws:iam::123456789012:role/Admin", arn])
-    assert out.returncode != 0
-    assert "must be an IAM role or user ARN" in " ".join(out.stderr.split()), out.stderr
+    assert "must be an IAM role or user ARN" in _refused(BAD_ADMINS[arn])
+
+
+GOOD_ADMINS = _apply(cluster_admin_principal_arns=[
+    "arn:aws:iam::123456789012:role/Admin", "arn:aws:iam::123456789012:user/alice",
+    "arn:aws-us-gov:iam::123456789012:role/path/Admin"])
 
 
 @requires_terraform
-def test_role_and_user_admins_are_accepted(tmp_path):
-    out = _apply(tmp_path, cluster_admin_principal_arns=[
-        "arn:aws:iam::123456789012:role/Admin", "arn:aws:iam::123456789012:user/alice",
-        "arn:aws-us-gov:iam::123456789012:role/path/Admin"])
-    assert out.returncode == 0, out.stderr
+def test_role_and_user_admins_are_accepted():
+    assert EVALS.refused(GOOD_ADMINS) is None, EVALS.refused(GOOD_ADMINS)
+
+
+NAMESPACE_COMMAND = _evaluate(["lb_controller_namespace_command"], namespace="forgd-x")
 
 
 @requires_terraform
-def test_the_namespace_gets_readiness_gates_before_the_chart(tmp_path):
+def test_the_namespace_gets_readiness_gates_before_the_chart():
     """With target-type ip, a rolling update without readiness gates stops
     an old pod before its replacement is a healthy ALB target, and governed
     prompts get 502s in between. The webhook injects gates only into pods
     created in a labelled namespace, so the label comes before the chart."""
-    command = _evaluate(tmp_path, ["lb_controller_namespace_command"], namespace="forgd-x")["lb_controller_namespace_command"]
+    command = EVALS[NAMESPACE_COMMAND]["lb_controller_namespace_command"]
     steps = [shlex.split(s) for s in command.split(" && ")]
     assert steps[0][:4] == ["kubectl", "create", "namespace", "forgd-x"], steps
     assert steps[1] == ["kubectl", "label", "namespace", "forgd-x",
@@ -393,8 +395,13 @@ def test_pods_are_associated_only_with_the_store_roles_and_the_controller():
     assert _attr(associations["connector"], "service_account") == "var.connector_service_account"
 
 
+TRUSTS = _evaluate({role: f'local.pod_identity_trust["{role}"]' for role in ("writer", "reader", "lb_controller")},
+                   cluster_name="prod-eks", namespace="forgd-x",
+                   writer_service_account="w-sa", reader_service_account="r-sa")
+
+
 @requires_terraform
-def test_each_pod_identity_role_trusts_only_its_own_service_account_in_this_cluster(tmp_path):
+def test_each_pod_identity_role_trusts_only_its_own_service_account_in_this_cluster():
     """Without these conditions any pod identity association in the account
     could take the role: another cluster's, or this cluster's for another
     service account."""
@@ -408,9 +415,7 @@ def test_each_pod_identity_role_trusts_only_its_own_service_account_in_this_clus
         'local.irsa ? data.aws_iam_policy_document.irsa_trust["lb_controller"].json'
         ' : local.pod_identity_trust["lb_controller"]')
 
-    exprs = {role: f'local.pod_identity_trust["{role}"]' for role in ("writer", "reader", "lb_controller")}
-    got = _evaluate(tmp_path, exprs, cluster_name="prod-eks", namespace="forgd-x",
-                    writer_service_account="w-sa", reader_service_account="r-sa")
+    got = EVALS[TRUSTS]
     subjects = {"writer": ("forgd-x", "w-sa"), "reader": ("forgd-x", "r-sa"),
                 "lb_controller": ("kube-system", "aws-load-balancer-controller")}
     for role, (namespace, service_account) in subjects.items():
@@ -425,12 +430,15 @@ def test_each_pod_identity_role_trusts_only_its_own_service_account_in_this_clus
         }, role
 
 
+README_TRUST = _evaluate({"writer": 'local.pod_identity_trust["writer"]'}, cluster_name="forgd-verdict")
+
+
 @requires_terraform
-def test_the_readme_trust_policy_is_the_one_the_module_produces(tmp_path):
+def test_the_readme_trust_policy_is_the_one_the_module_produces():
     readme = (ROOT / "deploy" / "terraform" / "README.md").read_text(encoding="utf-8")
     section = readme[readme.index("## Composing `cluster-eks` with `store-s3`"):]
     documented = json.loads(re.search(r"```json\n(.*?)```", section, re.S).group(1))
-    got = _evaluate(tmp_path, {"writer": 'local.pod_identity_trust["writer"]'}, cluster_name="forgd-verdict")
+    got = EVALS[README_TRUST]
     assert documented == json.loads(got["writer"])
 
 
@@ -482,13 +490,16 @@ def test_nodes_are_on_demand_by_default():
     assert _attr(_resources("aws_eks_node_group")["this"], "capacity_type") == "var.node_capacity_type"
 
 
+HINTS = {mode: _evaluate(["helm_values_hint"], identity_mode=mode) for mode in ["pod_identity", "irsa"]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("mode", ["pod_identity", "irsa"])
-def test_the_hint_annotates_the_service_accounts_only_under_irsa(tmp_path, mode):
+@pytest.mark.parametrize("mode", list(HINTS))
+def test_the_hint_annotates_the_service_accounts_only_under_irsa(mode):
     """Under Pod Identity an eks.amazonaws.com/role-arn annotation makes the
     EKS webhook inject a web identity token, which the AWS SDK tries first,
     so every pod fails to reach S3."""
-    hint = yaml.safe_load(_evaluate(tmp_path, ["helm_values_hint"], identity_mode=mode)["helm_values_hint"])
+    hint = yaml.safe_load(EVALS[HINTS[mode]]["helm_values_hint"])
     sas = hint["serviceAccounts"]
     assert set(sas) == {"writer", "reader"}, sas
     if mode == "pod_identity":
@@ -511,14 +522,17 @@ def test_the_default_oidc_secret_is_the_one_the_eks_example_names():
     assert default == f'"{_example_oidc_secret()}"', default
 
 
+SECRET_COMMAND = _evaluate(["lb_controller_namespace_command"], namespace="forgd-x",
+                           dashboard_oidc_secret_name="the-secret")
+
+
 @requires_terraform
-def test_the_controller_may_read_the_dashboard_oidc_secret_and_nothing_else(tmp_path):
+def test_the_controller_may_read_the_dashboard_oidc_secret_and_nothing_else():
     """Chart 3.5.0 grants the controller no secret access, and one secret it
     cannot read fails the whole ingress group. The grant is a namespaced
     Role naming that one secret, read-only, bound to the controller alone,
     and the command can be run again."""
-    command = _evaluate(tmp_path, ["lb_controller_namespace_command"], namespace="forgd-x",
-                        dashboard_oidc_secret_name="the-secret")["lb_controller_namespace_command"]
+    command = EVALS[SECRET_COMMAND]["lb_controller_namespace_command"]
     steps = []
     for step in command.split(" && "):
         if step.startswith("kubectl label "):
@@ -556,12 +570,13 @@ LB_CHART = "aws-load-balancer-controller-3.5.0.tgz"
 LB_CHART_SHA256 = "45051f634b33e10baccb3354d0681b7de787c60445e599fa276e0c9aedd4ccd5"
 
 
-def _install_command(tmp_path: Path) -> str:
-    expr = (_output_expr("lb_controller_install_command")
-            .replace("aws_eks_cluster.this.name", '"c"')
-            .replace("aws_iam_role.lb_controller[0].arn", '"arn:aws:iam::123456789012:role/lb"'))
-    tmp_path.mkdir()
-    return _evaluate(tmp_path, {"cmd": expr})["cmd"]
+INSTALL_COMMAND = _evaluate({"cmd": _output_expr("lb_controller_install_command")
+                             .replace("aws_eks_cluster.this.name", '"c"')
+                             .replace("aws_iam_role.lb_controller[0].arn", '"arn:aws:iam::123456789012:role/lb"')})
+
+
+def _install_command() -> str:
+    return EVALS[INSTALL_COMMAND]["cmd"]
 
 
 def test_the_controller_chart_is_installed_from_a_checked_file_not_a_repository():
@@ -603,7 +618,7 @@ def _run_install(command: str, tmp_path: Path, tools: tuple[str, ...]):
 @requires_terraform
 @pytest.mark.parametrize("tools", [("sha256sum",), ("shasum",)], ids=["sha256sum", "shasum"])
 def test_a_chart_whose_hash_differs_is_not_installed(tmp_path, tools):
-    command = _install_command(tmp_path / "tf")
+    command = _install_command()
     proc, calls = _run_install(command, tmp_path, tools)
     assert proc.returncode != 0
     assert [c.split()[0] for c in calls] == ["curl"], calls
@@ -613,7 +628,7 @@ def test_a_chart_whose_hash_differs_is_not_installed(tmp_path, tools):
 @pytest.mark.parametrize("tools", [("sha256sum",), ("shasum",)], ids=["sha256sum", "shasum"])
 def test_a_chart_whose_hash_matches_is_installed_from_the_file(tmp_path, tools):
     junk = hashlib.sha256(b"junk").hexdigest()
-    command = _install_command(tmp_path / "tf").replace(LB_CHART_SHA256, junk)
+    command = _install_command().replace(LB_CHART_SHA256, junk)
     proc, calls = _run_install(command, tmp_path, tools)
     assert proc.returncode == 0, proc.stderr
     assert calls[1].startswith(f"helm upgrade --install aws-load-balancer-controller ./{LB_CHART} "), calls
@@ -621,16 +636,20 @@ def test_a_chart_whose_hash_matches_is_installed_from_the_file(tmp_path, tools):
 
 # --- NetworkPolicy -------------------------------------------------------
 
+RENDERED = terraform_render.Renders("cluster-eks", REQUIRED)
+CNI = {"default": RENDERED.add(), "true": RENDERED.add(enable_network_policy=True),
+       "false": RENDERED.add(enable_network_policy=False)}
+
+
 @requires_terraform
-@pytest.mark.parametrize("enabled", [None, True, False], ids=["default", "true", "false"])
-def test_the_vpc_cni_enforces_network_policy_unless_turned_off(tmp_path, enabled):
+@pytest.mark.parametrize("enabled", list(CNI))
+def test_the_vpc_cni_enforces_network_policy_unless_turned_off(enabled):
     """The default VPC CNI enforces no NetworkPolicy, and the chart's
     trusted_header guard is satisfied by networkPolicy.enabled with the
     ingress controller's selectors."""
-    variables = dict(REQUIRED) if enabled is None else {**REQUIRED, "enable_network_policy": enabled}
-    rendered = terraform_render.render_module(tmp_path, "cluster-eks", variables)
+    rendered = RENDERED[CNI[enabled]]
     addons = rendered.get("aws_eks_addon.vpc_cni", MISSING_ADDON)
-    if enabled is False:
+    if enabled == "false":
         assert addons == [], addons
         return
     assert isinstance(addons, list) and len(addons) == 1, addons

@@ -185,7 +185,7 @@ def _timings_csv_in_tmp(tmp_path_factory):
 
 @pytest.fixture(autouse=True, scope="session")
 def _shared_render_cache(tmp_path_factory):
-    """terraform_render.Renders results, in a directory the xdist workers of
+    """terraform_render.Batch results, in a directory the xdist workers of
     one run share: each worker's basetemp is a child of the run's."""
     import terraform_render
 

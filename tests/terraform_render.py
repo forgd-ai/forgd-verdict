@@ -150,11 +150,18 @@ def render_many(tmp: Path, cases: list[tuple[Path, dict]], *, providers: list[st
             'variable "render_never" {\n  type    = string\n  default = "never"\n}\n', encoding="utf-8")
     (tmp / "tests" / "render.tftest.hcl").write_text(
         _test_file(cases, providers, mock_data, overrides), encoding="utf-8")
-    init = subprocess.run([terraform, f"-chdir={tmp}", "init", "-input=false", "-no-color",
-                           f"-plugin-dir={plugins}"], capture_output=True, text=True, timeout=300)
+    return _run_tests(tmp, len(cases), [f"-plugin-dir={plugins}"])
+
+
+def _run_tests(tmp: Path, n: int, init_args: list[str] = ()) -> list[dict | Refused]:
+    """`terraform test` in `tmp`, whose runs `case0`..`case<n-1>` each fail one
+    assertion whose message is a JSON value: per run, that value, or a
+    Refused holding the run's errors."""
+    init = subprocess.run([terraform, f"-chdir={tmp}", "init", "-input=false", "-no-color", *init_args],
+                          capture_output=True, text=True, timeout=300)
     assert init.returncode == 0, init.stderr
     run = subprocess.run([terraform, f"-chdir={tmp}", "test", "-json", "-no-color"],
-                         capture_output=True, text=True, timeout=300 + 10 * len(cases))
+                         capture_output=True, text=True, timeout=300 + 10 * n)
     rendered, errors = {}, {}
     for line in run.stdout.splitlines():
         try:
@@ -169,7 +176,47 @@ def render_many(tmp: Path, cases: list[tuple[Path, dict]], *, providers: list[st
     tail = [run.stdout[-4000:] + run.stderr[-4000:]]
     return [rendered[f"case{i}"] if f"case{i}" in rendered
             else Refused("\n".join(errors.get(f"case{i}") or errors.get(None) or tail))
-            for i in range(len(cases))]
+            for i in range(n)]
+
+
+OUTPUT = re.compile(r'^output "(\w+)"', re.M)
+
+
+def evaluate_many(tmp: Path, cases: list[tuple[dict[str, str], dict]]) -> list[dict | Refused]:
+    """Each (files, variables) in `cases`, a module of .tf files by name that
+    needs no provider and the variables to give it, applied in one
+    `terraform test`: its outputs by name, sensitive ones included, or for a
+    case terraform refuses, a Refused holding its errors."""
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    (tmp / "tests").mkdir(parents=True)
+    (tmp / "main.tf").write_text("", encoding="utf-8")
+    runs = []
+    for i, (files, variables) in enumerate(cases):
+        case = tmp / f"case{i}"
+        case.mkdir()
+        for name, text in files.items():
+            (case / name).write_text(text, encoding="utf-8")
+        (case / "render.tf").write_text(
+            'variable "render_never" {\n  type    = string\n  default = "never"\n}\n', encoding="utf-8")
+        outputs = [o for text in files.values() for o in OUTPUT.findall(text)]
+        runs.append(f'run "case{i}" {{\n  command   = apply\n  parallel  = true\n  state_key = "case{i}"\n'
+                    f'  module {{\n    source = "./case{i}"\n  }}\n  variables {{\n'
+                    + "".join(f"    {k} = {_hcl(v)}\n" for k, v in variables.items())
+                    + "  }\n  assert {\n"
+                    '    condition     = var.render_never == "fails"\n'
+                    "    error_message = nonsensitive(sensitive(jsonencode({\n"
+                    + "".join(f'      "{o}" = output.{o}\n' for o in outputs)
+                    + "    })))\n  }\n}\n")
+    (tmp / "tests" / "evaluate.tftest.hcl").write_text("".join(runs), encoding="utf-8")
+    return _run_tests(tmp, len(cases))
+
+
+def evaluate(tmp: Path, files: dict[str, str], variables: dict) -> dict:
+    """`files` applied once with `variables`: its outputs by name. Raises
+    Refused with terraform's errors when it refuses them."""
+    [got] = evaluate_many(tmp, [(files, variables)])
+    return _or_raise(got)
 
 
 def _or_raise(got: dict | Refused) -> dict:
@@ -211,55 +258,40 @@ def render(tmp: Path, module: Path, variables: dict, **kw) -> tuple[dict, set[tu
 CACHE: Path | None = None
 
 
-class Renders(Mapping):
-    """Cases of one module, each a dict of variables over `base`, rendered
-    together in one `terraform test` the first time any of them is read.
-    `add` registers a case at import and returns its key, so a test file
+class Batch(Mapping):
+    """Cases registered at import with `add`, which returns each one's key,
+    computed together the first time any of them is read, so a test file
     declares each case beside the test that reads it and every case is known
-    before the first render. Under xdist the first worker to read renders,
-    holding a lock in CACHE, and the others read its result. With `twice`,
-    `noise(key)` gives the paths a mock left random in that case."""
+    before the first terraform run. Under xdist the first worker to read
+    computes them, holding a lock in CACHE, and the others read its result.
+    Reading a case terraform refused raises Refused with its errors."""
 
-    def __init__(self, name: str, base: dict | None = None, *, module_dir: Path | None = None,
-                 twice: bool = False, **config):
-        self.name, self.base, self.twice = name, base or {}, twice
-        self.cases: dict[str, dict] = {}
-        self.module_dir = module_dir or module(name)
-        self.config = config or MODULES[name]
+    def __init__(self, name: str):
+        self.name = name
+        self.cases: dict[str, object] = {}
         self._got: dict | None = None
 
-    def add(self, **variables) -> str:
-        """The key of the case `base` with `variables` over it."""
-        assert self._got is None, "a case added after the cases rendered"
-        case = {**self.base, **variables}
+    def _register(self, case) -> str:
+        assert self._got is None, "a case added after the cases ran"
         key = json.dumps(case, sort_keys=True)
         self.cases.setdefault(key, case)
         return key
 
-    def _key(self) -> str:
-        files = {f.name: f.read_text(encoding="utf-8")
-                 for f in sorted([*self.module_dir.glob("*.tf"), *self.module_dir.glob("*.json")])}
-        config = {k: getattr(v, "__qualname__", v) for k, v in self.config.items()}
-        blob = json.dumps([self.name, files, self.cases, self.twice, config], sort_keys=True, default=str)
-        return hashlib.sha256(blob.encode()).hexdigest()[:20]
+    def _fingerprint(self) -> object:
+        """Everything besides the cases that the results depend on."""
+        return None
 
-    def _render(self, tmp: Path) -> dict:
-        kw = {**self.config, "plugins": plugin_dir(self.module_dir)}
-        cases = [(self.module_dir, v) for v in self.cases.values()]
-        if self.twice:
-            try:
-                return {k: {"rendered": r, "noise": sorted(map(list, n))} for k, (r, n)
-                        in zip(self.cases, render_twice(tmp, cases, **kw), strict=True)}
-            except Refused as e:
-                return dict.fromkeys(self.cases, {"refused": str(e)})
-        return {k: {"refused": str(r)} if isinstance(r, Refused) else {"rendered": r, "noise": []}
-                for k, r in zip(self.cases, render_many(tmp, cases, **kw), strict=True)}
+    def _compute(self, tmp: Path) -> dict:
+        """key -> {"refused": errors} or what `__getitem__` returns, under "got"."""
+        raise NotImplementedError
 
     def _load(self) -> dict:
         if self._got is None:
-            key = self._key()
+            blob = json.dumps([type(self).__name__, self.name, self._fingerprint(), self.cases],
+                              sort_keys=True, default=str)
+            key = hashlib.sha256(blob.encode()).hexdigest()[:20]
             if CACHE is None:
-                got = self._render(Path(tempfile.mkdtemp(prefix="render-")))
+                got = self._compute(Path(tempfile.mkdtemp(prefix="batch-")))
             else:
                 with open(CACHE / f"{key}.lock", "w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -267,7 +299,7 @@ class Renders(Mapping):
                     if done.exists():
                         got = json.loads(done.read_text(encoding="utf-8"))
                     else:
-                        got = self._render(CACHE / key)
+                        got = self._compute(CACHE / key)
                         done.write_text(json.dumps(got), encoding="utf-8")
             self._got = got
         return self._got
@@ -278,20 +310,72 @@ class Renders(Mapping):
             raise Refused(got["refused"])
         return got
 
-    def __getitem__(self, key: str) -> dict:
-        """The case's rendering. Raises Refused with terraform's errors when
-        it refuses the case."""
-        return self._case(key)["rendered"]
+    def __getitem__(self, key: str):
+        return self._case(key)["got"]
 
-    def noise(self, key: str) -> set[tuple]:
-        assert self.twice, "rendered once: no noise to give"
-        return {tuple(p) for p in self._case(key)["noise"]}
+    def refused(self, key: str) -> str | None:
+        """Terraform's errors for the case, or None when it accepted it."""
+        return self._load()[key].get("refused")
 
     def __iter__(self):
         return iter(self.cases)
 
     def __len__(self) -> int:
         return len(self.cases)
+
+
+class Renders(Batch):
+    """Cases of one module, each a dict of variables over `base`, rendered
+    together in one `terraform test`; reading a key gives that case's
+    rendering. With `twice`, `noise(key)` gives the paths a mock left random
+    in that case."""
+
+    def __init__(self, name: str, base: dict | None = None, *, module_dir: Path | None = None,
+                 twice: bool = False, **config):
+        super().__init__(name)
+        self.base, self.twice = base or {}, twice
+        self.module_dir = module_dir or module(name)
+        self.config = config or MODULES[name]
+
+    def add(self, **variables) -> str:
+        """The key of the case `base` with `variables` over it."""
+        return self._register({**self.base, **variables})
+
+    def _fingerprint(self) -> object:
+        files = {f.name: f.read_text(encoding="utf-8")
+                 for f in sorted([*self.module_dir.glob("*.tf"), *self.module_dir.glob("*.json")])}
+        config = {k: getattr(v, "__qualname__", v) for k, v in self.config.items()}
+        return [files, self.twice, config]
+
+    def _compute(self, tmp: Path) -> dict:
+        kw = {**self.config, "plugins": plugin_dir(self.module_dir)}
+        cases = [(self.module_dir, v) for v in self.cases.values()]
+        if self.twice:
+            try:
+                return {k: {"got": r, "noise": sorted(map(list, n))} for k, (r, n)
+                        in zip(self.cases, render_twice(tmp, cases, **kw), strict=True)}
+            except Refused as e:
+                return dict.fromkeys(self.cases, {"refused": str(e)})
+        return {k: {"refused": str(r)} if isinstance(r, Refused) else {"got": r, "noise": []}
+                for k, r in zip(self.cases, render_many(tmp, cases, **kw), strict=True)}
+
+    def noise(self, key: str) -> set[tuple]:
+        assert self.twice, "rendered once: no noise to give"
+        return {tuple(p) for p in self._case(key)["noise"]}
+
+
+class Evaluations(Batch):
+    """Provider-free cases, each a dict of .tf files by name and the
+    variables to apply them with, evaluated together in one `terraform
+    test`; reading a key gives that case's outputs by name."""
+
+    def add(self, files: dict[str, str], **variables) -> str:
+        """The key of `files` applied with `variables`."""
+        return self._register([files, variables])
+
+    def _compute(self, tmp: Path) -> dict:
+        return {k: {"refused": str(r)} if isinstance(r, Refused) else {"got": r}
+                for k, r in zip(self.cases, evaluate_many(tmp, list(self.cases.values())), strict=True)}
 
 
 def _empty(value) -> bool:
