@@ -1167,13 +1167,13 @@ self-hosted runner inside the VPC with the input left off, as a
 
 ## Terraform version
 
-**1.9.8**, pinned in `.github/workflows/ci.yml` for validation. Use the same
+**1.14.9**, pinned in `.github/workflows/ci.yml` for validation. Use the same
 locally and in any workflow that applies. 1.9 rejects things 1.5 accepted
 (`for_each = [1]` among them), so a passing `terraform validate` on an older
 binary is not evidence.
 
 ```
-terraform version   # expect 1.9.x
+terraform version   # expect 1.14.x
 ```
 
 ## Moving to azurerm 5

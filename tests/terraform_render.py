@@ -381,10 +381,10 @@ def _stack_tree(tmp: Path, source: Path) -> Path:
     backend block is dropped: `terraform test` does not use it, and `init`
     would ask for its settings.
 
-    The kubelet identity is read with `try` in both copies. Terraform 1.9
-    applies `override_resource` values only after the plan, and a mock plans
-    the computed `kubelet_identity` block as an empty list, so indexing it
-    fails before the override is reached."""
+    The kubelet identity is read with `try` in both copies. A mock plans the
+    computed `kubelet_identity` block as an empty list, so indexing it fails
+    a plan that has no override for it, as in
+    tests/test_cluster_aks_plan_time.py."""
     example = source / "examples" / "aks"
     sources = {}
     for m in MODULE_BLOCK.finditer((example / "main.tf").read_text(encoding="utf-8")):

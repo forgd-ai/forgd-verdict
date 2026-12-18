@@ -65,7 +65,7 @@ and a top-level module missing from `LAYERS`.
 
 ## Terraform and Helm
 
-CI pins Terraform `1.9.8` (`TERRAFORM_VERSION` in
+CI pins Terraform `1.14.9` (`TERRAFORM_VERSION` in
 `.github/workflows/ci.yml`) and Helm `3.19.0`. It runs `terraform fmt
 -check` and `terraform validate` on every module and example, and the
 Python tests render the modules and the chart.
@@ -77,7 +77,7 @@ did not skip. With `CI` set, the Terraform rendering tests also fail
 rather than skip on a terraform older than 1.7 or a module whose providers
 were never initialised (`_require` in `tests/terraform_render.py`).
 
-Run the module tests under Terraform 1.9.8 before pushing a module change:
+Run the module tests under Terraform 1.14.9 before pushing a module change:
 which values are known at plan time differs between versions, so a test
 that passes on another release can fail in CI.
 
