@@ -25,7 +25,6 @@ from pathlib import Path
 import pytest
 import terraform_render
 from hcl_text import _blocks
-from terraform_render import off_versus_baseline
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "store-azure"
@@ -519,26 +518,55 @@ CONTAINER_RETENTION = [
 ]
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-azure", module_dir=terraform_render.baseline("store-azure"), twice=True)
+NEW = terraform_render.Renders("store-azure", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    old, new = _PAIRS[json.dumps([variables, current or {}], sort_keys=True)]
+    return terraform_render.diff(OLD[old], NEW[new], OLD.noise(old) & NEW.noise(new))
+
+
+OFF_VARIABLES = [
     AZURE,
     {**AZURE, "container_name": "evidence", "identity_name": "mi-w", "reader_identity_name": "mi-r",
      "tags": {"team": "sec"}},
-], ids=["defaults", "names-and-tags"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_assignment_renders_as_it_did_before_control(tmp_path, variables, current):
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+_register_baseline(AZURE, {"control_enabled": True})
+_register_baseline(AZURE, {"storage_account_delete_lock": True})
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "names-and-tags"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_assignment_renders_as_it_did_before_control(variables, current):
     """Every resource in the module, rendered in full with a mocked provider,
     equals the pinned baseline's rendering of the same variables, apart
     from CONTAINER_RETENTION, its two assignments under `count`: built-in
     roles, no condition, no custom role, no resource group lookup and no
     lock."""
-    assert off_versus_baseline(tmp_path, "store-azure", variables, current) == CONTAINER_RETENTION
+    assert off_versus_baseline(variables, current) == CONTAINER_RETENTION
 
 
 @requires_terraform
-def test_on_the_rendering_shows_the_writer_condition(tmp_path):
+def test_on_the_rendering_shows_the_writer_condition():
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-azure", AZURE, {"control_enabled": True})
+    found = off_versus_baseline(AZURE, {"control_enabled": True})
     assert any(d.startswith("azurerm_role_assignment.app_writes_findings")
                and "state/runtime-overrides.json" in d for d in found), found
     assert any(d.startswith("azurerm_role_assignment.app_writes_findings") and "Contributor" in d
@@ -663,18 +691,48 @@ def test_off_the_built_in_roles_are_assigned_and_there_is_no_lock(current):
 
 
 @requires_terraform
-def test_off_there_is_no_lock_even_when_it_is_left_on(tmp_path):
+def test_off_there_is_no_lock_even_when_it_is_left_on():
     """The off comparison against the baseline, with the lock variable set."""
-    assert off_versus_baseline(tmp_path, "store-azure", AZURE,
-                               {"storage_account_delete_lock": True}) == CONTAINER_RETENTION
+    assert off_versus_baseline(AZURE, {"storage_account_delete_lock": True}) == CONTAINER_RETENTION
 
 
 RG_ALWAYS = ('data "azurerm_resource_group" "findings" {\n  count = var.control_enabled ? 1 : 0',
              'data "azurerm_resource_group" "findings" {\n  count = 1')
 
 
-@requires_terraform
-@pytest.mark.parametrize("now,then,variables,also", [
+class EditedRenders(terraform_render.Batch):
+    """Copies of store-azure, each with (now, then) edits made once in its
+    main.tf, rendered with their variables in one `terraform test`."""
+
+    def add(self, edits: list[tuple[str, str]], variables: dict) -> str:
+        return self._register([edits, variables])
+
+    def _fingerprint(self) -> object:
+        return {f.name: f.read_text(encoding="utf-8") for f in sorted(MODULE.glob("*.tf"))}
+
+    def _compute(self, tmp: Path) -> dict:
+        cases = []
+        for i, (edits, variables) in enumerate(self.cases.values()):
+            copy = tmp / "edited" / f"copy{i}"
+            copy.mkdir(parents=True)
+            for f in MODULE.glob("*.tf"):
+                text = f.read_text(encoding="utf-8")
+                if f.name == "main.tf":
+                    for now, then in edits:
+                        assert text.count(now) == 1, now
+                        text = text.replace(now, then)
+                (copy / f.name).write_text(text, encoding="utf-8")
+            cases.append((copy, variables))
+        got = terraform_render.render_many(tmp / "render", cases, **terraform_render.MODULES["store-azure"],
+                                           plugins=terraform_render.plugin_dir(MODULE))
+        return {k: {"refused": str(r)} if isinstance(r, terraform_render.Refused) else {"got": r}
+                for k, r in zip(self.cases, got, strict=True)}
+
+
+EDITED = EditedRenders("store-azure-edited")
+EXCESS_IDS = ["reader-delete", "writer-container-delete", "writer-built-in", "built-in-left-on",
+              "lock-missing", "off-custom-role", "off-resource-group"]
+EXCESS = [
     ('description       = "Blob read only: no container action."\n'
      '  assignable_scopes = [data.azurerm_resource_group.findings[0].id]\n\n'
      '  permissions {\n    actions      = []\n    data_actions = [local.blob_read_action]',
@@ -699,11 +757,16 @@ RG_ALWAYS = ('data "azurerm_resource_group" "findings" {\n  count = var.control_
      'resource "azurerm_role_definition" "reader" {\n  count             = 1', AZURE,
      [RG_ALWAYS, ('var.control_enabled ? null : "Storage Blob Data Reader"', "null")]),
     (*RG_ALWAYS, AZURE, []),
-], ids=["reader-delete", "writer-container-delete", "writer-built-in", "built-in-left-on",
-        "lock-missing", "off-custom-role", "off-resource-group"])
+]
+EXCESS_KEYS = {id_: EDITED.add([(now, then), *also], variables)
+               for id_, (now, then, variables, also) in zip(EXCESS_IDS, EXCESS, strict=True)}
+
+
+@requires_terraform
+@pytest.mark.parametrize("now,then,variables,also", EXCESS, ids=EXCESS_IDS)
 def test_the_checker_catches_excess_permissions_a_built_in_role_or_a_missing_lock(
-        tmp_path, now, then, variables, also):
-    rendered = terraform_render.render_edited(tmp_path, "store-azure", variables, [(now, then), *also])
+        request, now, then, variables, also):
+    rendered = EDITED[EXCESS_KEYS[request.node.callspec.id]]
     control = variables is ON
     assert azure_problems(rendered, lock=control, control=control)
 

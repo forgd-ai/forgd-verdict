@@ -22,7 +22,6 @@ from pathlib import Path
 import pytest
 import terraform_render
 from hcl_text import _attr, _blocks, _walk
-from terraform_render import off_versus_baseline
 from test_store_conformance import _install_fake_gcs, den, rec
 
 from forgd_verdict.store import open_store
@@ -902,29 +901,58 @@ def test_the_writers_reach_every_store_write_but_the_overrides(monkeypatch, pref
 # --- off is the plan from before control existed -------------------------------
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-gcs", module_dir=terraform_render.baseline("store-gcs"), twice=True)
+NEW = terraform_render.Renders("store-gcs", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    old, new = _PAIRS[json.dumps([variables, current or {}], sort_keys=True)]
+    return terraform_render.diff(OLD[old], NEW[new], OLD.noise(old) & NEW.noise(new))
+
+
+OFF_VARIABLES = [
     REQUIRED,
     {**REQUIRED, "key_prefix": "forgd",
      "kms_key_name": "projects/p/locations/eu/keyRings/r/cryptoKeys/k"},
     {**REQUIRED, "writer_members": {"ingest": "serviceAccount:ingest@p.iam.gserviceaccount.com"},
      "reader_members": {"dash": "serviceAccount:dash@p.iam.gserviceaccount.com"}},
-], ids=["defaults", "prefix-and-kms", "extra-members"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_binding_renders_as_it_did_before_control(tmp_path, variables, current):
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+ON_PREFIXES = ["", "forgd"]
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+for _prefix in ON_PREFIXES:
+    _register_baseline({**REQUIRED, "key_prefix": _prefix}, {"control_enabled": True})
+
+
+@requires_terraform
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "prefix-and-kms", "extra-members"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_binding_renders_as_it_did_before_control(variables, current):
     """Every resource and data source in the module, rendered in full with a
     mocked provider, equals the pinned baseline's rendering of the same
     variables: the same for_each keys, and each binding's role, member and
     condition, title included, unchanged, so none is replaced."""
-    assert off_versus_baseline(tmp_path, "store-gcs", variables, current) == []
+    assert off_versus_baseline(variables, current) == []
 
 
 @requires_terraform
-@pytest.mark.parametrize("prefix", ["", "forgd"])
-def test_on_the_rendering_shows_the_writer_exclusion(tmp_path, prefix):
+@pytest.mark.parametrize("prefix", ON_PREFIXES)
+def test_on_the_rendering_shows_the_writer_exclusion(prefix):
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-gcs", {**REQUIRED, "key_prefix": prefix},
-                                {"control_enabled": True})
+    found = off_versus_baseline({**REQUIRED, "key_prefix": prefix}, {"control_enabled": True})
     for binding in ("writer_create", "writer_mutable_delete"):
         assert any(d.startswith(f"google_storage_bucket_iam_member.{binding}.module.condition")
                    and OVERRIDES_OBJECT in d for d in found), (binding, found)

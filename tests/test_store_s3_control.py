@@ -19,7 +19,6 @@ import shutil
 
 import pytest
 import terraform_render
-from terraform_render import off_versus_baseline
 from test_terraform_modules import STORE_S3, _blocks, _policy_documents, _top_level
 
 MODULE = STORE_S3.parent
@@ -428,25 +427,53 @@ def test_the_writer_deny_output_matches_the_bucket_policys_deny(prefix):
 # --- off is the plan from before control existed -------------------------------
 
 
-@requires_terraform
-@pytest.mark.parametrize("variables", [
+OLD = terraform_render.Renders("store-s3", module_dir=terraform_render.baseline("store-s3"), twice=True)
+NEW = terraform_render.Renders("store-s3", twice=True)
+_PAIRS: dict[str, tuple[str, str]] = {}
+
+
+def _register_baseline(variables: dict, current: dict | None = None) -> None:
+    """Registers the pinned baseline given `variables` and the current module
+    given `variables` and `current`, each rendered twice, for
+    `off_versus_baseline` to compare."""
+    _PAIRS[json.dumps([variables, current or {}], sort_keys=True)] = (
+        OLD.add(**variables), NEW.add(**{**variables, **(current or {})}))
+
+
+def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
+    """Every difference between the pinned baseline and the current module
+    `_register_baseline(variables, current)` registered."""
+    old, new = _PAIRS[json.dumps([variables, current or {}], sort_keys=True)]
+    return terraform_render.diff(OLD[old], NEW[new], OLD.noise(old) & NEW.noise(new))
+
+
+OFF_VARIABLES = [
     REQUIRED,
     {**REQUIRED, "key_prefix": "forgd", "kms_key_arn": "arn:aws:kms:eu-west-1:111111111111:key/k"},
     {**REQUIRED, "writer_role_name": "w", "reader_role_name": "r", "tags": {"team": "sec"}},
-], ids=["defaults", "prefix-and-kms", "names-and-tags"])
-@pytest.mark.parametrize("current", [{}, {"control_enabled": False}], ids=["default", "explicit"])
-def test_off_every_resource_renders_as_it_did_before_control(tmp_path, variables, current):
-    """Every resource and data source in the module, rendered in full with a
-    mocked provider, including every statement of the bucket policy, equals
-    the pinned baseline's rendering of the same variables."""
-    assert off_versus_baseline(tmp_path, "store-s3", variables, current) == []
+]
+OFF_CURRENT = [{}, {"control_enabled": False}]
+ON = {"control_enabled": True, "control_assume_role_policy": "{}"}
+for _variables in OFF_VARIABLES:
+    for _current in OFF_CURRENT:
+        _register_baseline(_variables, _current)
+_register_baseline(REQUIRED, ON)
 
 
 @requires_terraform
-def test_on_the_rendering_shows_the_writer_deny(tmp_path):
+@pytest.mark.parametrize("variables", OFF_VARIABLES, ids=["defaults", "prefix-and-kms", "names-and-tags"])
+@pytest.mark.parametrize("current", OFF_CURRENT, ids=["default", "explicit"])
+def test_off_every_resource_renders_as_it_did_before_control(variables, current):
+    """Every resource and data source in the module, rendered in full with a
+    mocked provider, including every statement of the bucket policy, equals
+    the pinned baseline's rendering of the same variables."""
+    assert off_versus_baseline(variables, current) == []
+
+
+@requires_terraform
+def test_on_the_rendering_shows_the_writer_deny():
     """The comparison above can see the control changes."""
-    found = off_versus_baseline(tmp_path, "store-s3", REQUIRED,
-                                {"control_enabled": True, "control_assume_role_policy": "{}"})
+    found = off_versus_baseline(REQUIRED, ON)
     assert any("WriterCannotWriteRuntimeOverrides" in d and d.startswith("data.aws_iam_policy_document.bucket")
                for d in found), found
 
