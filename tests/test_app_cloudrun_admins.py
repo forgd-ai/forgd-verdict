@@ -491,7 +491,7 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left
     Mutation: set FORGD_OVERRIDES_ENABLED, FORGD_OVERRIDES_WRITER_ROLES,
     FORGD_OVERRIDES_VERIFY_KEY or FORGD_OVERRIDES_SIGNING_KEY whatever
     dashboard_admins_enabled says."""
-    assert aca_admins.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
+    assert terraform_render.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
     rendered = RENDERED[OFF[intake, left_set]]
     for name in (ENABLED, WRITER_ROLES, SIGNING, VERIFY, SIGNING_KEY, *VERIFY_KEYS):
         assert name not in json.dumps(rendered), name

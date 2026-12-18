@@ -917,8 +917,7 @@ def _register_baseline(variables: dict, current: dict | None = None) -> None:
 def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
     """Every difference between the pinned baseline and the current module
     `_register_baseline(variables, current)` registered."""
-    old, new = _PAIRS[json.dumps([variables, current or {}], sort_keys=True)]
-    return terraform_render.diff(OLD[old], NEW[new], OLD.noise(old) & NEW.noise(new))
+    return terraform_render.versus_baseline(OLD, NEW, _PAIRS[json.dumps([variables, current or {}], sort_keys=True)])
 
 
 OFF_VARIABLES = [

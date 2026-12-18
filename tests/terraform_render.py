@@ -9,8 +9,11 @@ reaches a cloud. The value comes back through a failed assertion's error
 message, the one place `terraform test` prints an expression's value.
 
 Each `terraform test` costs a provider start, and each further run in it far
-less, so a test file declares its cases on a `Renders` and they render
-together the first time one is read.
+less, so a test file declares its cases at import on a `Batch` and they run
+together the first time one is read: `Renders` for a module,
+`EditedRenders` for copies of one with edits to its main.tf, `Evaluations`
+for provider-free .tf files (a module's variables and expressions built
+from its locals), and `Stacks` for examples/aks with its modules.
 
 A mock provider fills every computed attribute with a random string, and the
 provider still validates what it receives, so the attributes other resources
@@ -216,13 +219,6 @@ def evaluate_many(tmp: Path, cases: list[tuple[dict[str, str], dict]], command: 
     return _run_tests(tmp, len(cases))
 
 
-def evaluate(tmp: Path, files: dict[str, str], variables: dict, command: str = "apply") -> dict:
-    """`files` applied once with `variables`: its outputs by name. Raises
-    Refused with terraform's errors when it refuses them."""
-    [got] = evaluate_many(tmp, [(files, variables)], command)
-    return _or_raise(got)
-
-
 def _or_raise(got: dict | Refused) -> dict:
     if isinstance(got, Refused):
         raise got
@@ -250,12 +246,6 @@ def render_twice(tmp: Path, cases: list[tuple[Path, dict]], **kw) -> list[tuple[
     by rendering every case twice in one `terraform test`."""
     got = [_or_raise(g) for g in render_many(tmp, [c for c in cases for _ in (0, 1)], **kw)]
     return [(got[2 * i], _noise(got[2 * i], got[2 * i + 1])) for i in range(len(cases))]
-
-
-def render(tmp: Path, module: Path, variables: dict, **kw) -> tuple[dict, set[tuple]]:
-    """The rendering, and the paths in it a mock left random."""
-    [got] = render_twice(tmp, [(module, variables)], **kw)
-    return got
 
 
 # Set by conftest to a directory every xdist worker of one run shares.
@@ -392,6 +382,57 @@ class Evaluations(Batch):
     def _compute(self, tmp: Path) -> dict:
         return {k: {"refused": str(r)} if isinstance(r, Refused) else {"got": r}
                 for k, r in zip(self.cases, evaluate_many(tmp, list(self.cases.values()), self.command), strict=True)}
+
+
+class EditedRenders(Batch):
+    """Cases of module `name`, each a list of edits to its main.tf and the
+    variables to render the edited copy with, rendered together in one
+    `terraform test`; reading a key gives that case's rendering. An edit is
+    (now, then) or (now, then, first): `now` replaced by `then` once, where
+    `now` must occur exactly once, or with `first` true at its first
+    occurrence. The edits are checked when a case is added."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.module_dir = module(name)
+
+    def _edit(self, edits) -> str:
+        main = (self.module_dir / "main.tf").read_text(encoding="utf-8")
+        for now, then, *first in edits:
+            assert (now in main) if any(first) else main.count(now) == 1, now
+            main = main.replace(now, then, 1)
+        return main
+
+    def add(self, edits: list[tuple], **variables) -> str:
+        """The key of the module with `edits`, rendered with `variables`."""
+        self._edit(edits)
+        return self._register([[list(e) for e in edits], variables])
+
+    def _fingerprint(self) -> object:
+        return {f.name: f.read_text(encoding="utf-8") for f in sorted(self.module_dir.glob("*.tf"))}
+
+    def _compute(self, tmp: Path) -> dict:
+        cases = []
+        for i, (edits, variables) in enumerate(self.cases.values()):
+            src = tmp / "modules" / f"case{i}"
+            src.mkdir(parents=True)
+            for f in self.module_dir.glob("*.tf"):
+                shutil.copy(f, src / f.name)
+            (src / "main.tf").write_text(self._edit(edits), encoding="utf-8")
+            cases.append((src, variables))
+        got = render_many(tmp / "render", cases, **MODULES[self.name],
+                                           plugins=plugin_dir(self.module_dir))
+        return {k: {"refused": str(r)} if isinstance(r, Refused) else {"got": r}
+                for k, r in zip(self.cases, got, strict=True)}
+
+
+
+
+def versus_baseline(baseline: Renders, current: Renders, keys: tuple[str, str]) -> list[str]:
+    """Every difference between the baseline's case and the current one's,
+    outside paths random in both."""
+    old, new = keys
+    return diff(baseline[old], current[new], baseline.noise(old) & current.noise(new))
 
 
 def _empty(value) -> bool:
@@ -577,31 +618,6 @@ def render_module(tmp: Path, name: str, variables: dict) -> dict:
                        plugins=plugin_dir(module(name)))
 
 
-def render_edited(tmp: Path, name: str, variables: dict, edits: list[tuple[str, str]]) -> dict:
-    """Module `name` with each (now, then) replaced once in its main.tf,
-    rendered once with `variables`."""
-    src = tmp / "module"
-    src.mkdir(parents=True)
-    for f in module(name).glob("*.tf"):
-        shutil.copy(f, src / f.name)
-    main = (src / "main.tf").read_text(encoding="utf-8")
-    for now, then in edits:
-        assert main.count(now) == 1, now
-        main = main.replace(now, then)
-    (src / "main.tf").write_text(main, encoding="utf-8")
-    return render_once(tmp / "render", src, variables, **MODULES[name],
-                       plugins=plugin_dir(module(name)))
-
-
-def off_versus_baseline(tmp: Path, name: str, variables: dict, current: dict | None = None) -> list[str]:
-    """Every difference between the pinned baseline and the current module,
-    both given `variables`; the current one also gets `current`."""
-    (old, old_noise), (new, new_noise) = render_twice(
-        tmp, [(baseline(name), variables), (module(name), {**variables, **(current or {})})],
-        **MODULES[name], plugins=plugin_dir(module(name)))
-    return diff(old, new, old_noise & new_noise)
-
-
 # --- examples/aks, rendered with every module it composes -----------------------
 
 TERRAFORM = ROOT / "deploy" / "terraform"
@@ -732,12 +748,6 @@ def render_aks_stack_once(tmp: Path, variables: dict, *, source: Path = TERRAFOR
     it rejects the inputs."""
     [got] = render_aks_stacks(tmp, [(source, variables)])
     return _or_raise(got)
-
-
-def render_aks_stack(tmp: Path, variables: dict, *, source: Path = TERRAFORM) -> tuple[dict, set[tuple]]:
-    """The rendering, twice, and the paths in it a mock left random."""
-    first, second = (_or_raise(g) for g in render_aks_stacks(tmp, [(source, variables)] * 2))
-    return first, _noise(first, second)
 
 
 class Stacks(Batch):

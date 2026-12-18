@@ -534,8 +534,7 @@ def _register_baseline(variables: dict, current: dict | None = None) -> None:
 def off_versus_baseline(variables: dict, current: dict | None = None) -> list[str]:
     """Every difference between the pinned baseline and the current module
     `_register_baseline(variables, current)` registered."""
-    old, new = _PAIRS[json.dumps([variables, current or {}], sort_keys=True)]
-    return terraform_render.diff(OLD[old], NEW[new], OLD.noise(old) & NEW.noise(new))
+    return terraform_render.versus_baseline(OLD, NEW, _PAIRS[json.dumps([variables, current or {}], sort_keys=True)])
 
 
 OFF_VARIABLES = [
@@ -700,36 +699,7 @@ RG_ALWAYS = ('data "azurerm_resource_group" "findings" {\n  count = var.control_
              'data "azurerm_resource_group" "findings" {\n  count = 1')
 
 
-class EditedRenders(terraform_render.Batch):
-    """Copies of store-azure, each with (now, then) edits made once in its
-    main.tf, rendered with their variables in one `terraform test`."""
-
-    def add(self, edits: list[tuple[str, str]], variables: dict) -> str:
-        return self._register([edits, variables])
-
-    def _fingerprint(self) -> object:
-        return {f.name: f.read_text(encoding="utf-8") for f in sorted(MODULE.glob("*.tf"))}
-
-    def _compute(self, tmp: Path) -> dict:
-        cases = []
-        for i, (edits, variables) in enumerate(self.cases.values()):
-            copy = tmp / "edited" / f"copy{i}"
-            copy.mkdir(parents=True)
-            for f in MODULE.glob("*.tf"):
-                text = f.read_text(encoding="utf-8")
-                if f.name == "main.tf":
-                    for now, then in edits:
-                        assert text.count(now) == 1, now
-                        text = text.replace(now, then)
-                (copy / f.name).write_text(text, encoding="utf-8")
-            cases.append((copy, variables))
-        got = terraform_render.render_many(tmp / "render", cases, **terraform_render.MODULES["store-azure"],
-                                           plugins=terraform_render.plugin_dir(MODULE))
-        return {k: {"refused": str(r)} if isinstance(r, terraform_render.Refused) else {"got": r}
-                for k, r in zip(self.cases, got, strict=True)}
-
-
-EDITED = EditedRenders("store-azure-edited")
+EDITED = terraform_render.EditedRenders("store-azure")
 EXCESS_IDS = ["reader-delete", "writer-container-delete", "writer-built-in", "built-in-left-on",
               "lock-missing", "off-custom-role", "off-resource-group"]
 EXCESS = [
@@ -758,7 +728,7 @@ EXCESS = [
      [RG_ALWAYS, ('var.control_enabled ? null : "Storage Blob Data Reader"', "null")]),
     (*RG_ALWAYS, AZURE, []),
 ]
-EXCESS_KEYS = {id_: EDITED.add([(now, then), *also], variables)
+EXCESS_KEYS = {id_: EDITED.add([(now, then), *also], **variables)
                for id_, (now, then, variables, also) in zip(EXCESS_IDS, EXCESS, strict=True)}
 
 

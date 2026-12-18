@@ -60,12 +60,12 @@ CLOUDRUN = terraform_render.Renders("app-cloudrun")
 
 
 # Every edited rendering a test below reads: one `terraform test` per module.
-ECS_EDITED = aca_admins.EditedRenders("app-ecs")
-ACA_EDITED = aca_admins.EditedRenders("app-aca")
-CLOUDRUN_EDITED = aca_admins.EditedRenders("app-cloudrun")
+ECS_EDITED = terraform_render.EditedRenders("app-ecs")
+ACA_EDITED = terraform_render.EditedRenders("app-aca")
+CLOUDRUN_EDITED = terraform_render.EditedRenders("app-cloudrun")
 
 
-def _mutated(edited: aca_admins.EditedRenders, variables: dict, now: str, then: str,
+def _mutated(edited: terraform_render.EditedRenders, variables: dict, now: str, then: str,
              also: tuple[tuple[str, str], ...] = ()) -> str:
     """The key in `edited` of its module with the FIRST `now` in main.tf
     replaced by `then`, and each (now, then) in `also`, which must occur

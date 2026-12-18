@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-from pathlib import Path
 
 import pytest
 import terraform_render
@@ -110,48 +108,6 @@ def refused(evals: terraform_render.Evaluations, key: str) -> str:
     errors = evals.refused(key)
     assert errors is not None, "terraform accepted it"
     return _flat(errors)
-
-
-class EditedRenders(terraform_render.Batch):
-    """Cases of module `name`, each a list of edits to its main.tf and the
-    variables to render the edited copy with, rendered together in one
-    `terraform test`; reading a key gives that case's rendering. An edit is
-    (now, then, first): `now` replaced by `then` once, where `now` must
-    occur exactly once, or with `first` at its first occurrence. The edits
-    are checked when a case is added."""
-
-    def __init__(self, name: str):
-        super().__init__(name)
-        self.module_dir = terraform_render.module(name)
-
-    def _edit(self, edits) -> str:
-        main = (self.module_dir / "main.tf").read_text(encoding="utf-8")
-        for now, then, first in edits:
-            assert (now in main) if first else main.count(now) == 1, now
-            main = main.replace(now, then, 1)
-        return main
-
-    def add(self, edits: list[tuple[str, str, bool]], **variables) -> str:
-        """The key of the module with `edits`, rendered with `variables`."""
-        self._edit(edits)
-        return self._register([[list(e) for e in edits], variables])
-
-    def _fingerprint(self) -> object:
-        return {f.name: f.read_text(encoding="utf-8") for f in sorted(self.module_dir.glob("*.tf"))}
-
-    def _compute(self, tmp: Path) -> dict:
-        cases = []
-        for i, (edits, variables) in enumerate(self.cases.values()):
-            src = tmp / "modules" / f"case{i}"
-            src.mkdir(parents=True)
-            for f in self.module_dir.glob("*.tf"):
-                shutil.copy(f, src / f.name)
-            (src / "main.tf").write_text(self._edit(edits), encoding="utf-8")
-            cases.append((src, variables))
-        got = terraform_render.render_many(tmp / "render", cases, **terraform_render.MODULES[self.name],
-                                           plugins=terraform_render.plugin_dir(self.module_dir))
-        return {k: {"refused": str(r)} if isinstance(r, terraform_render.Refused) else {"got": r}
-                for k, r in zip(self.cases, got, strict=True)}
 
 
 # --- off -------------------------------------------------------------------------
@@ -449,14 +405,6 @@ VERSUS_BASELINE = {left_set: (BASELINE.add(), CURRENT.add(**(LEFT_SET if left_se
 ON_VERSUS_BASELINE = (BASELINE.add(), CURRENT.add(**RENDER_ON))
 
 
-def versus_baseline(baseline: terraform_render.Renders, current: terraform_render.Renders,
-                    keys: tuple[str, str]) -> list[str]:
-    """Every difference between the baseline's case and the current one's,
-    outside paths random in both."""
-    old, new = keys
-    return terraform_render.diff(baseline[old], current[new], baseline.noise(old) & current.noise(new))
-
-
 def _containers(rendered: dict) -> dict[str, dict]:
     """"address.path" -> container, for every container the rendering holds."""
     out = {}
@@ -504,7 +452,7 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left
 
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
-    assert versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[left_set]) == OTEL_TOKEN_SECRET_PER_ORG
+    assert terraform_render.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[left_set]) == OTEL_TOKEN_SECRET_PER_ORG
     rendered = RENDERED[OFF[left_set]]
     assert _containers(rendered)
     for name in (ENABLED, WRITER_ROLES, VERIFY_KEY, SIGNING_KEY, SIGNING_SECRET):
@@ -514,7 +462,7 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left
 @requires_terraform
 def test_on_the_baseline_comparison_sees_the_variable():
     """The comparison above can see the change."""
-    found = versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
+    found = terraform_render.versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
     for name in (ENABLED, WRITER_ROLES, VERIFY_KEY, SIGNING_KEY, SIGNING_SECRET):
         assert any(name in d for d in found), (name, found)
 
@@ -527,7 +475,7 @@ ACA_EDIT = ('FORGD_OVERRIDES_WRITER_ROLES = join(",", local.overrides_writer_rol
             'FORGD_OVERRIDES_WRITER_ROLES = "verdict,collector,intake,ingest"')
 # Ingest on an identity of its own.
 ACA_INGEST_OWN = ("ingest = var.identity_id }", "ingest = var.reader_identity_id }")
-EDITED = EditedRenders("app-aca")
+EDITED = terraform_render.EditedRenders("app-aca")
 INGEST_OWN = EDITED.add([(*ACA_INGEST_OWN, False)], **{**RENDER, **RENDER_ON})
 ALWAYS_INTAKE = EDITED.add([(*ACA_EDIT, False)], **{**RENDER, **RENDER_ON})
 

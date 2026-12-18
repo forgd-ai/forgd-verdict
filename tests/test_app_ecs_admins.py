@@ -474,7 +474,7 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left
 
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
-    assert aca_admins.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
+    assert terraform_render.versus_baseline(BASELINE, CURRENT, VERSUS_BASELINE[intake, left_set]) == []
     rendered = RENDERED[OFF[intake, left_set]]
     assert _containers(rendered)
     assert ENABLED not in json.dumps(rendered)
@@ -484,7 +484,7 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(left
 @requires_terraform
 def test_on_the_baseline_comparison_sees_the_variable():
     """The comparison above can see the change."""
-    found = aca_admins.versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
+    found = terraform_render.versus_baseline(BASELINE, CURRENT, ON_VERSUS_BASELINE)
     assert any(ENABLED in d for d in found), found
     assert any(WRITER_ROLES in d for d in found), found
 
@@ -571,7 +571,7 @@ def test_on_every_container_has_the_writer_roles_the_module_deploys(variables, k
     assert {e[WRITER_ROLES] for e in envs.values()} == {roles}
 
 
-EDITED = aca_admins.EditedRenders("app-ecs")
+EDITED = terraform_render.EditedRenders("app-ecs")
 ALWAYS_INTAKE = EDITED.add([(WRITER_ROLES_EXPR, '"verdict,collector,intake,ingest"', False)], **{**NO_INTAKE, **ON})
 INGEST_OWN = EDITED.add([("collector = var.writer_role_arn, ingest = var.writer_role_arn }",
                           "collector = var.writer_role_arn, ingest = var.reader_role_arn }", False)],

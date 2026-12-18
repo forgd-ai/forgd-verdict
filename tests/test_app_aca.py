@@ -244,13 +244,6 @@ def _evaluation(files: dict[str, str], required: dict | None = None,
             {**(REQUIRED if required is None else required), **variables})
 
 
-def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
-              ref: re.Pattern = _REF, **variables) -> dict:
-    """`_evaluation`'s outputs that are not null, from one terraform run."""
-    got = terraform_render.evaluate(root, *_evaluation(files, required, ref, **variables))
-    return {n: v for n, v in got.items() if v is not None}
-
-
 def test_leaving_the_connector_out_removes_every_mention_of_it():
     """Outside comments and heredoc descriptions."""
     for name, text in _left_out().items():
