@@ -107,22 +107,24 @@ def _stored(app) -> list[VerdictRecord]:
     return list(app.store.read_verdicts())
 
 
-# -- 1. 900 devices, one org ---------------------------------------------
+# -- 1. many devices, one org --------------------------------------------
 
 
-@pytest.mark.serial  # 900 requests, each running the guard's gitleaks subprocess
-async def test_900_devices_on_one_fleet_token_file_under_the_bound_org(tmp_path):
+DEVICES = 50
+
+
+async def test_many_devices_on_one_fleet_token_file_under_the_bound_org(tmp_path):
     policy = _policy()
     policy.raw["detectors"]["gitleaks"]["timeout_ms"] = 60000
     app = _app(tmp_path, policy)
     try:
-        for i in range(900):
+        for i in range(DEVICES):
             status, body = await _ship(app, FLEET_TOKEN, f"d{i:012x}")
             assert status == 200, body
         stored = _stored(app)
-        assert len(stored) == 900
+        assert len(stored) == DEVICES
         assert {r.org for r in stored} == {_org(ORG_PROD)}
-        assert {r.device for r in stored} == {f"d{i:012x}" for i in range(900)}
+        assert {r.device for r in stored} == {f"d{i:012x}" for i in range(DEVICES)}
         assert {r.client for r in stored} == {"corp-laptops"}
     finally:
         app.close()

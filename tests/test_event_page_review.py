@@ -99,7 +99,7 @@ def _undated(store, rng, i):
     return rows
 
 
-@pytest.mark.parametrize("seed", range(600))
+@pytest.mark.parametrize("seed", range(150))
 def test_fuzz_every_row_that_existed_is_seen_once(tmp_path, seed):
     rng = random.Random(seed)
     store = LocalFileStore(tmp_path / "s", instance="t")

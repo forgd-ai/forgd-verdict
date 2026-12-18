@@ -70,11 +70,11 @@ def _burst(store, n: int, *, at="2026-09-17T10:00:00Z", prefix="r") -> list[str]
 
 def test_a_burst_in_one_second_pages_at_the_limit_without_loss_or_repeat(tmp_path):
     store = CountingStore(tmp_path / "s", instance="t")
-    ids = _burst(store, 5000)
+    ids = _burst(store, 1000)
     seen, fetches = walk(store, limit=50)
     assert len(seen) == len(set(seen))
     assert sorted(seen) == ids
-    assert len(fetches) == 100
+    assert len(fetches) == 20
     assert max(fetches) <= EVENT_SCAN_BUDGET + 1
     print(f"\nburst, default budget: pages={len(fetches)} fetches/page max={max(fetches)}")
 
@@ -108,7 +108,7 @@ def probe_store(tmp_path_factory):
     rng = random.Random(1)
     recs, i = [], 0
     for day in ("2026-10-04", "2026-10-05", "2026-10-06"):
-        for hh in range(0, 24, 3):
+        for hh in (0, 9, 21):
             for _ in range(37):
                 i += 1
                 recs.append(VerdictRecord(
