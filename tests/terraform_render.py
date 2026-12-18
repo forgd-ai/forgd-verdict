@@ -332,13 +332,16 @@ class Renders(Batch):
     """Cases of one module, each a dict of variables over `base`, rendered
     together in one `terraform test`; reading a key gives that case's
     rendering. With `twice`, `noise(key)` gives the paths a mock left random
-    in that case."""
+    in that case. `module_dir` renders another copy of the module, such as
+    a pinned baseline or an edited one, with the providers installed in
+    `plugins_from`, by default the module `name`."""
 
     def __init__(self, name: str, base: dict | None = None, *, module_dir: Path | None = None,
-                 twice: bool = False, **config):
+                 plugins_from: Path | None = None, twice: bool = False, **config):
         super().__init__(name)
         self.base, self.twice = base or {}, twice
         self.module_dir = module_dir or module(name)
+        self.plugins_from = plugins_from or (module(name) if module(name).is_dir() else self.module_dir)
         self.config = config or MODULES[name]
 
     def add(self, **variables) -> str:
@@ -352,7 +355,7 @@ class Renders(Batch):
         return [files, self.twice, config]
 
     def _compute(self, tmp: Path) -> dict:
-        kw = {**self.config, "plugins": plugin_dir(self.module_dir)}
+        kw = {**self.config, "plugins": plugin_dir(self.plugins_from)}
         cases = [(self.module_dir, v) for v in self.cases.values()]
         if self.twice:
             try:
