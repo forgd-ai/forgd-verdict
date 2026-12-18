@@ -19,6 +19,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 from hcl_text import _attr, _blocks, _close, _walk
 
 from forgd_verdict.policy import ENV_OVERRIDES
@@ -204,15 +205,14 @@ def _assignments(body: str) -> dict[str, str]:
             for j, m in enumerate(starts)}
 
 
-def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
-              ref: re.Pattern = _REF, **variables) -> dict:
-    """Every resource the files would create with its instance keys, every
-    local, and every output that is not null, evaluated by terraform with no
-    provider. A resource or data attribute an expression reads, whatever
-    `ref` matches, becomes the string "ref", and a bare resource its
-    instances, each an object whose attributes are "ref"."""
-    root.mkdir(parents=True)
-    (root / "variables.tf").write_text(files["variables.tf"], encoding="utf-8")
+def _evaluation(files: dict[str, str], required: dict | None = None,
+                ref: re.Pattern = _REF, **variables) -> tuple[dict[str, str], dict]:
+    """The provider-free module, and the variables to apply it with, whose
+    outputs are every resource the files would create with its instance
+    keys, every local, and every output of theirs. A resource or data
+    attribute an expression reads, whatever `ref` matches, becomes the
+    string "ref", and a bare resource its instances, each an object whose
+    attributes are "ref"."""
     locals_, resources, outputs, bare = {}, {}, {}, {}
     for k, labels, inner in _blocks(files["main.tf"]):
         if k == "locals":
@@ -242,16 +242,15 @@ def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
              + "".join(f"    {n} = local.{n}\n" for n in locals_) + "  }\n}\n")
     main += "".join(f'output "o_{n}" {{\n  sensitive = true\n  value = {sub(e)}\n}}\n'
                     for n, e in outputs.items())
-    (root / "main.tf").write_text(main, encoding="utf-8")
-    (root / "terraform.tfvars.json").write_text(json.dumps({**(REQUIRED if required is None else required), **variables}),
-                                                   encoding="utf-8")
-    for cmd in (["init", "-input=false", "-no-color"],
-                ["apply", "-auto-approve", "-input=false", "-no-color"]):
-        out = subprocess.run([terraform, f"-chdir={root}", *cmd], capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={root}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {n: v["value"] for n, v in json.loads(out.stdout).items()}
+    return ({"variables.tf": files["variables.tf"], "main.tf": main},
+            {**(REQUIRED if required is None else required), **variables})
+
+
+def _evaluate(root: Path, files: dict[str, str], required: dict | None = None,
+              ref: re.Pattern = _REF, **variables) -> dict:
+    """`_evaluation`'s outputs that are not null, from one terraform run."""
+    got = terraform_render.evaluate(root, *_evaluation(files, required, ref, **variables))
+    return {n: v for n, v in got.items() if v is not None}
 
 
 def test_leaving_the_connector_out_removes_every_mention_of_it():
