@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_dashboard_views_pinned import (  # noqa: F401
+from dashboard_seed import (  # noqa: F401
     PAGES,
     _admin,
     _get,

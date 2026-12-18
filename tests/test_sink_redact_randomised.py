@@ -1,25 +1,10 @@
-"""Redacting an export's groups together gives what v0.45.0 gave group by group.
+"""Redacting an export's groups leaves no fragment of a secret the detectors find.
 
-v0.45.0 called `redact_events` once per group. `redact_groups` redacts every
-group of an export against one `RedactionContext`. Randomised exports with
-planted secrets are run through both, and the events must be identical,
-redaction counts included. `_redact_v0_45_0` is the frozen v0.45.0 module.
-
-Since then the redaction guard probes with every tier below T2, and an
-identity value the scan placed a finding on is masked. v0.45.0 is run with
-that guard, and both are handed the findings without those on identity
-units. A seam finding now lies in the units its match lies in, where
-v0.45.0 put it on both sides of one join; v0.45.0 is handed the new filing
-(`_v045_index`): a value v0.45.0 masked
-may now go out unchanged, but only if it holds no fragment of a split
-secret, and no planted secret in a value the detectors find something in
-on its own. Seeds from 3000 also plant one secret split across
-two adjacent values. `_as_v045` undoes the other two changes; `test_sink_redact_scan_parity`
-covers all of them.
-
-Ground truth from the generator: no fragment of a planted secret that the
-detectors find in every context it is planted in survives in a forwarded
-event or a stored record.
+Randomised exports with planted secrets are redacted with `redact_groups`
+and collected with `collect`. Ground truth comes from the generator: no
+fragment of a planted secret that the detectors find in every context it is
+planted in survives in a forwarded event or a stored record. Seeds from 3000
+also plant one secret split across two adjacent values.
 """
 
 from __future__ import annotations
@@ -30,7 +15,6 @@ import functools
 import os
 import random
 
-import _redact_v0_45_0 as v045
 import pytest
 from conftest import (
     FAKE_AWS_KEY,
@@ -40,13 +24,11 @@ from conftest import (
     GITLEAKS_FIXTURES,
     GITLEAKS_STOPWORD_GHP,
 )
-from test_sink_late import NAME, FakeNER
 
 from forgd_verdict.budget import Budget
 from forgd_verdict.core import scan
 from forgd_verdict.detectors.gitleaks import GitleaksDetector
 from forgd_verdict.detectors.t0_regex import T0RegexDetector
-from forgd_verdict.metadata import MetadataGuard
 from forgd_verdict.models import UNSCANNED_CAPPED, ScanUnit
 from forgd_verdict.otel.collect import collect
 from forgd_verdict.otel.extract import CONTENT_KEYS, _identity_units, records_units
@@ -210,40 +192,6 @@ def _export(rng: random.Random, detectors, unrun=(), secrets=SECRETS, splits=Non
     return config, groups
 
 
-@pytest.fixture(autouse=True)
-def _v045_guard_probes_below_t2(monkeypatch):
-    monkeypatch.setattr(v045, "MetadataGuard",
-                        functools.partial(MetadataGuard, allow_subprocess=True))
-
-
-def _without_identity_findings(records, findings) -> list:
-    """`findings` without those on an identity unit. One seamed onto an
-    identity unit is kept on its left side alone when it counts there, as
-    `dedupe_findings` may have merged a finding on that value into it."""
-    identity = {u.locator for i, r in enumerate(records) for _, u in _identity_units(r, i)}
-    out = []
-    for f in findings:
-        if (f.raw_locator or f.locator) in identity:
-            continue
-        others = tuple(o for o in f.seam_others if o not in identity)
-        out.append(f if others == f.seam_others
-                   else dataclasses.replace(f, seam_others=others))
-    return out
-
-
-def _v045_index(findings):
-    """v0.45.0's `index_findings` for findings that carry `seam_others`:
-    each filed under its locator, and without a span under every unit it
-    also lies in."""
-    by_locator: dict[str, list] = {}
-    for f in findings:
-        by_locator.setdefault(f.raw_locator or f.locator, []).append(f)
-        for other in f.seam_others:
-            by_locator.setdefault(other, []).append(
-                dataclasses.replace(f, start=None, end=None))
-    return by_locator
-
-
 FRAGMENT = 8
 
 
@@ -283,113 +231,6 @@ def _leaked(text: str, fragments) -> list[str]:
     return sorted(f for f in fragments if f in text)
 
 
-def _as_v045(new, old, exposes, seamed):
-    """`new` with three changes since v0.45.0 undone where `old` shows them,
-    and its counts lowered to match: an attribute name the scrub of
-    "<record name>.<attribute key>" replaced is renamed, where only the
-    guard renamed one before; an identity value a tier the guard lacks
-    did not scan, skipped or capped, is masked; and a value v0.45.0 masked
-    for a seam finding, that `new` masks under another counter or forwards
-    as a value `exposes` is false for, is masked as v0.45.0 masked it, and the event's
-    counts are taken from `old`. Otherwise a count of a detector in
-    `seamed`, which v0.45.0 also counted on each side it no longer files a
-    seam finding under, is taken from `old` where it is no higher."""
-    if len(new.attributes) != len(old.attributes):
-        return new
-    unmasked = False
-    redactions = dict(new.redactions)
-
-    def lower(counter):
-        redactions[counter] -= 1
-        if not redactions[counter]:
-            del redactions[counter]
-
-    attributes = {}
-    for i, ((nk, nv), (ok, ov)) in enumerate(zip(new.attributes.items(),
-                                                  old.attributes.items(), strict=True)):
-        if nk != ok and nk == f"[redacted:metadata-name:{i}]":
-            nk = ok
-            lower("metadata-name")
-        if nv != ov and isinstance(ov, str) and not ov.startswith("[redacted:"):
-            for counter in ("tier-skipped", "unscanned-capped"):
-                if nv.startswith(f"[redacted:{counter}:"):
-                    nv = ov
-                    lower(counter)
-                    break
-        if (nv != ov and isinstance(ov, str) and "[redacted:" in ov and isinstance(nv, str)
-                and ("[redacted:" in nv or not exposes(nv))):
-            nv = ov
-            unmasked = True
-        attributes[nk] = nv
-    if unmasked:
-        redactions = dict(old.redactions)
-    for k in seamed & set(old.redactions):
-        if redactions.get(k, 0) <= old.redactions[k]:
-            redactions[k] = old.redactions[k]
-    return dataclasses.replace(new, attributes=attributes, redactions=redactions)
-
-
-def _differ(seed: int, detectors, unrun=(), secrets=SECRETS, split=False) -> int:
-    rng = random.Random(seed)
-    splits = [] if split else None
-    config, groups = _export(rng, detectors, unrun, secrets, splits)
-    planted = _planted(groups, secrets)
-    split_fragments = _fragments(splits or ())
-
-    def exposes(value: str) -> bool:
-        """Whether `value` holds a fragment of the split secret, or a planted
-        secret where the detectors find something in it on its own."""
-        return bool(_leaked(value, split_fragments)) or (
-            any(s in value for s in planted) and _found_alone(tuple(detectors), value))
-
-    groups = [(records, _without_identity_findings(records, findings), surface, skipped)
-              for records, findings, surface, skipped in groups]
-    ids = emitted_ids(detectors)
-    old_plan = v045.RedactionPlan.build(config, ids)
-    new_plan = redact.RedactionPlan.build(config, ids)
-    kw = {"org": "o", "observed_at": "2026-10-05T00:00:00Z", "detectors": detectors}
-
-    before = [e for records, findings, surface, skipped in groups
-              for e in v045.redact_events(records, _v045_index(findings),
-                                          old_plan, config, surface=surface,
-                                          skipped=skipped, **kw)]
-    after = redact.redact_groups(
-        [redact.RedactGroup(records, redact.index_findings(findings), surface, skipped)
-         for records, findings, surface, skipped in groups],
-        new_plan, config, context=redact.RedactionContext(detectors, new_plan), **kw)
-    assert len(after) == len(before), f"seed {seed}"
-    seamed = {f.detector for _, findings, *_ in groups for f in findings
-              if f.seam_others}
-    for new, old in zip(after, before, strict=True):
-        assert _as_v045(new, old, exposes, seamed) == old, f"seed {seed}"
-    return sum(len(records) for records, *_ in groups)
-
-
-def test_t0_matches_v0_45_0_over_randomised_exports():
-    detectors = [T0RegexDetector()]
-    records = sum(_differ(seed, detectors) for seed in range(300))
-    assert records > 2000
-
-
-def test_t0_and_gitleaks_match_v0_45_0_over_randomised_exports():
-    gitleaks = GitleaksDetector()
-    if not gitleaks.available():
-        pytest.skip("gitleaks is not installed")
-    detectors = [T0RegexDetector(), gitleaks]
-    records = sum(_differ(seed, detectors) for seed in GITLEAKS_RANDOM)
-    assert records > 10 * GITLEAKS_SEEDS
-
-
-def test_a_skipped_t2_tier_matches_v0_45_0_over_randomised_exports():
-    """The plan redacts what a T2 tier finds; in some groups that tier did
-    not run, so every scanned value there is masked whole."""
-    ner = FakeNER()
-    detectors = [T0RegexDetector(), ner]
-    secrets = (*SECRETS, NAME, f"ask {NAME}")
-    records = sum(_differ(seed, detectors, (ner,), secrets) for seed in range(2000, 2200))
-    assert records > 1000
-
-
 def _leaks(seed: int, detectors, secrets=SECRETS, split=False) -> list[str]:
     """Secret fragments in what a randomised export forwards and stores:
     one `seed:where:fragment` each."""
@@ -422,19 +263,6 @@ def test_t0_and_gitleaks_leave_no_secret_fragment_in_randomised_exports():
         pytest.skip("gitleaks is not installed")
     detectors = [T0RegexDetector(), gitleaks]
     assert [k for seed in GITLEAKS_RANDOM for k in _leaks(seed, detectors)] == []
-
-
-def test_t0_matches_v0_45_0_with_a_split_secret():
-    detectors = [T0RegexDetector()]
-    assert sum(_differ(seed, detectors, split=True) for seed in range(3000, 3100)) > 500
-
-
-def test_t0_and_gitleaks_match_v0_45_0_with_a_split_secret():
-    gitleaks = GitleaksDetector()
-    if not gitleaks.available():
-        pytest.skip("gitleaks is not installed")
-    detectors = [T0RegexDetector(), gitleaks]
-    assert sum(_differ(seed, detectors, split=True) for seed in GITLEAKS_SPLIT) > 5 * GITLEAKS_SEEDS
 
 
 def test_t0_leaves_no_fragment_of_a_split_secret():

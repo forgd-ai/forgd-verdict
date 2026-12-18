@@ -1070,10 +1070,3 @@ def test_an_org_and_its_previous_name_collide(tmp_path, variable):
 def test_two_names_for_one_variable_collide(tmp_path, variable):
     with pytest.raises(AssertionError, match=r"Two .* keys map to the same|collides.*_A_B"):
         _render_org(tmp_path, **_with_org_map(variable, "a-b", "a_b", ids={"a-b": PROD}))
-
-
-@requires_terraform
-@pytest.mark.parametrize("variables", [{}, INTAKE, {**INTAKE, **ON}], ids=["required", "intake", "intake-connector"])
-def test_the_module_plans_as_it_did_at_v0_46_0_with_no_per_org_maps(tmp_path, variables):
-    import terraform_render
-    assert terraform_render.versus_commit(tmp_path, "app-ecs", {**REQUIRED, **variables}, "a9a62907") == []

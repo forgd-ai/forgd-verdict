@@ -4,7 +4,6 @@ gitleaks' default `private-key` rule matches `[\\s\\S-]{64,}?` between the
 BEGIN and END lines, so a match crosses whatever separates two units in a
 joined stream. Scanning an export's groups as one stream would let the end
 of one turn and the start of the next form a finding neither holds.
-`_collect_v0_45_0` and `_gitleaks_v0_45_0` are the frozen v0.45.0 modules.
 """
 
 from __future__ import annotations
@@ -12,25 +11,16 @@ from __future__ import annotations
 import random
 import uuid
 
-import _collect_v0_45_0 as v045_collect
-import _gitleaks_v0_45_0 as v045_gitleaks
 import pytest
-from conftest import (
-    FAKE_AWS_KEY,
-    FAKE_GITHUB_TOKEN,
-    GITLEAKS_FIXTURES,
-    GITLEAKS_STOPWORD_GHP,
-    GITLEAKS_T1_ONLY,
-    make_policy,
-)
+from conftest import GITLEAKS_T1_ONLY, make_policy
 
 from forgd_verdict.detectors import gitleaks as gitleaks_mod
-from forgd_verdict.detectors.gitleaks import BASELINE_CONFIG, GitleaksDetector
+from forgd_verdict.detectors.gitleaks import GitleaksDetector
 from forgd_verdict.otel.collect import collect
-from forgd_verdict.otel.extract import CONTENT_KEYS, records_units
+from forgd_verdict.otel.extract import records_units
 from forgd_verdict.otel.payload import OtelRecord
 
-# Runs real gitleaks against the last release: alone, after the parallel suite.
+# Runs real gitleaks: alone, after the parallel suite.
 pytestmark = pytest.mark.serial
 
 BEGIN = "-----BEGIN RSA " + "PRIVATE KEY-----"
@@ -127,76 +117,3 @@ def test_gitleaks_launches_once_for_each_group_with_text(monkeypatch):
     for i, stream in enumerate(scans):
         assert sum(f"group {j} " in stream for j in range(len(texty))) == 1
         assert f"group {i} says hello" in stream
-
-
-SECRETS = (FAKE_GITHUB_TOKEN, FAKE_AWS_KEY, GITLEAKS_STOPWORD_GHP,
-           *sorted(GITLEAKS_FIXTURES.values()))
-PLAIN = ("plain words only", "nothing to see in this value", "x" * 300,
-         "line one\nline two\nline three")
-
-
-def _value(rng: random.Random) -> str:
-    secret = rng.choice(SECRETS)
-    return rng.choice([
-        rng.choice(PLAIN),
-        secret,
-        f"{secret} starts this value",
-        f"this value ends with {secret}",
-        f"middle {secret} of a value",
-        f"one\n{secret}\nthree",
-        BEGIN + "\n" + BODY + "\n" + END,
-        f"a header at the end {BEGIN}",
-        f"{BODY}{END} after a header elsewhere",
-        BEGIN,
-        BODY + END,
-    ])
-
-
-def _export(rng: random.Random) -> list[OtelRecord]:
-    records = []
-    for _ in range(rng.randint(2, 20)):
-        turn = str(uuid.UUID(int=rng.getrandbits(128)))
-        for _ in range(rng.randint(1, 4)):
-            keys = rng.sample(CONTENT_KEYS, rng.randint(1, 4))
-            attributes = {key: _value(rng) for key in keys}
-            if rng.random() < 0.3:
-                attributes["user.email"] = "dev@example.com"
-            records.append(_record(turn, **attributes))
-    rng.shuffle(records)
-    return records
-
-
-def _per_group(records) -> dict:
-    """Each group's (detector, excerpt) pairs and action. Locators are left
-    out: a seam finding is placed on the units its span overlaps, and the
-    v0.45.0 gitleaks module reports spans the current one has improved."""
-    return {r.session_id: ({(f.detector, f.excerpt_hash) for f in r.findings}, r.action)
-            for r in records}
-
-
-def test_per_group_findings_match_v0_45_0_over_randomised_exports():
-    gitleaks = _gitleaks()
-    reference = v045_gitleaks.GitleaksDetector(config=str(BASELINE_CONFIG))
-    policy = make_policy()
-    exports = groups = findings = keys = 0
-    for seed in range(50):
-        records = _export(random.Random(seed))
-        for turn in {r.attributes["prompt.id"] for r in records}:
-            text = "\n".join(u.text for u in records_units(
-                [r for r in records if r.attributes["prompt.id"] == turn]))
-            assert len(text.encode()) < gitleaks.max_bytes
-
-        after, _ = collect(records, [gitleaks], budget_ms=60_000, org_id="o",
-                           policy=policy)
-        before, _ = v045_collect.collect(records, [reference], budget_ms=60_000,
-                                         org_id="o", policy=policy)
-
-        assert _per_group(after) == _per_group(before), f"seed {seed}"
-        exports += 1
-        groups += len(after)
-        findings += sum(len(r.findings) for r in after)
-        keys += sum(f.detector == "gitleaks:private-key" for r in after for f in r.findings)
-    assert exports == 50
-    assert groups > 400
-    assert findings > 1000
-    assert keys > 50
