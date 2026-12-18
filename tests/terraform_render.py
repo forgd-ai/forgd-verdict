@@ -665,73 +665,117 @@ def _stack_tree(tmp: Path, source: Path) -> Path:
     return root
 
 
-def _render_stack_once(tmp: Path, source: Path, variables: dict) -> dict:
-    root = _stack_tree(tmp, source)
+class StackRefused(Refused):
+    """Terraform refused the stack's configuration; the message is its errors."""
+
+
+def _stack_run(i: int, case: Path, source: Path, variables: dict) -> str:
+    """The run that applies the stack laid out in `case`, from `source`, with
+    `variables`, and dumps every module's resources and the example's data
+    sources."""
     example = source / "examples" / "aks"
-    modules = [m.group(1) for m in MODULE_BLOCK.finditer((example / "main.tf").read_text(encoding="utf-8"))]
-    overrides = []
-    for m in MODULE_BLOCK.finditer((example / "main.tf").read_text(encoding="utf-8")):
+    blocks = list(MODULE_BLOCK.finditer((example / "main.tf").read_text(encoding="utf-8")))
+    out = [f'run "case{i}" {{\n  command   = apply\n  parallel  = true\n  state_key = "case{i}"\n'
+           f'  module {{\n    source = "./case{i}/examples/aks"\n  }}\n  variables {{']
+    out.extend(f"    {k} = {_hcl(v)}" for k, v in variables.items())
+    out.append("  }")
+    for m in blocks:
         src = re.search(r'source\s*=\s*"\.\./\.\./modules/([\w-]+)"', m.group(2)).group(1)
         if re.search(r"^\s*count\s*=", m.group(2), re.M):
             continue
-        for block, kind, name in addresses(tmp / "modules" / src):
+        for block, kind, name in addresses(case / "modules" / src):
             values = _aks_stack(block, kind, name)
             if values and block == "resource":
-                overrides.append(f"override_resource {{\n  target = module.{m.group(1)}.{kind}.{name}\n"
-                                 f"  values = {_hcl(values)}\n}}")
-    dump = [f'    "module.{m}" = output.render_{m}' for m in modules]
-    dump += [f'    "data.{kind}.{name}" = data.{kind}.{name}'
+                out.append(f"  override_resource {{\n    target = module.{m.group(1)}.{kind}.{name}\n"
+                           f"    values = {_hcl(values)}\n  }}")
+    dump = [f'      "module.{m.group(1)}" = output.render_{m.group(1)}' for m in blocks]
+    dump += [f'      "data.{kind}.{name}" = data.{kind}.{name}'
              for block, kind, name in addresses(example) if block == "data"]
-    (root / "tests").mkdir()
-    (root / "terraform.tfvars.json").write_text(json.dumps(variables), encoding="utf-8")
-    (root / "tests" / "render.tftest.hcl").write_text("\n".join([
+    out.append("  assert {")
+    out.append('    condition     = var.render_never == "fails"')
+    out.append("    error_message = nonsensitive(sensitive(jsonencode({\n" + "\n".join(dump) + "\n    })))")
+    out.append("  }\n}")
+    return "\n".join(out)
+
+
+def render_aks_stacks(tmp: Path, cases: list[tuple[Path, dict]]) -> list[dict | StackRefused]:
+    """examples/aks rendered once per (source, variables) in `cases`, in one
+    `terraform test`: every module's resources under `module.<name>`, or for
+    a case terraform rejects, a StackRefused holding its errors. `source` is
+    laid out like deploy/terraform and holds examples/aks and any modules to
+    use in place of the repository's."""
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    (tmp / "tests").mkdir(parents=True)
+    (tmp / "main.tf").write_text(
+        'terraform {\n  required_providers {\n    azurerm = {\n      source = "hashicorp/azurerm"\n'
+        "    }\n  }\n}\n", encoding="utf-8")
+    runs = []
+    for i, (source, variables) in enumerate(cases):
+        _stack_tree(tmp / f"case{i}", source)
+        runs.append(_stack_run(i, tmp / f"case{i}", source, variables))
+    (tmp / "tests" / "render.tftest.hcl").write_text("\n".join([
         'mock_provider "azurerm" {',
         '  mock_data "azurerm_resource_group" {',
         f'    defaults = {_hcl({"location": "uksouth", "id": RG})}',
         "  }",
         "}",
-        *overrides,
-        'run "render" {\n  command = apply\n  assert {',
-        '    condition     = var.render_never == "fails"',
-        "    error_message = nonsensitive(sensitive(jsonencode({\n" + "\n".join(dump) + "\n    })))",
-        "  }\n}",
+        *runs,
     ]) + "\n", encoding="utf-8")
-    init = subprocess.run([terraform, f"-chdir={root}", "init", "-input=false", "-no-color",
-                           f"-plugin-dir={plugin_dir(TERRAFORM / 'examples' / 'aks')}"],
-                          capture_output=True, text=True, timeout=300)
-    assert init.returncode == 0, init.stderr
-    run = subprocess.run([terraform, f"-chdir={root}", "test", "-json", "-no-color"],
-                         capture_output=True, text=True, timeout=300)
-    rendered, errors = None, []
-    for line in run.stdout.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        diag = event.get("diagnostic") or {}
-        if diag.get("summary") == "Test assertion failed" and diag.get("detail"):
-            rendered = json.loads(diag["detail"])
-        elif diag.get("severity") == "error":
-            errors.append(f"{diag.get('summary')}: {diag.get('detail')}")
-    if rendered is None:
-        raise StackRefused("\n".join(errors) or run.stdout[-4000:] + run.stderr[-4000:])
-    return rendered
-
-
-class StackRefused(AssertionError):
-    """Terraform refused the stack's configuration; the message is its errors."""
+    got = _run_tests(tmp, len(cases), [f"-plugin-dir={plugin_dir(TERRAFORM / 'examples' / 'aks')}"])
+    return [StackRefused(str(g)) if isinstance(g, Refused) else g for g in got]
 
 
 def render_aks_stack_once(tmp: Path, variables: dict, *, source: Path = TERRAFORM) -> dict:
     """examples/aks rendered once with `variables`, every module's resources
-    under `module.<name>`. `source` is laid out like deploy/terraform and
-    holds examples/aks and any modules to use in place of the repository's.
-    Raises StackRefused with terraform's errors when it rejects the inputs."""
-    return _render_stack_once(tmp, source, variables)
+    under `module.<name>`. Raises StackRefused with terraform's errors when
+    it rejects the inputs."""
+    [got] = render_aks_stacks(tmp, [(source, variables)])
+    return _or_raise(got)
 
 
-def render_aks_stack(tmp: Path, variables: dict, **kw) -> tuple[dict, set[tuple]]:
+def render_aks_stack(tmp: Path, variables: dict, *, source: Path = TERRAFORM) -> tuple[dict, set[tuple]]:
     """The rendering, twice, and the paths in it a mock left random."""
-    first = render_aks_stack_once(tmp / "a", variables, **kw)
-    second = render_aks_stack_once(tmp / "b", variables, **kw)
+    first, second = (_or_raise(g) for g in render_aks_stacks(tmp, [(source, variables)] * 2))
     return first, _noise(first, second)
+
+
+class Stacks(Batch):
+    """Cases of examples/aks, each a source laid out like deploy/terraform
+    and the variables to give it over `base`, rendered together in one
+    `terraform test`; reading a key gives that case's rendering, every
+    module's resources under `module.<name>`. With `twice`, `noise(key)`
+    gives the paths a mock left random in that case."""
+
+    def __init__(self, name: str, base: dict | None = None, *, twice: bool = False):
+        super().__init__(name)
+        self.base, self.twice = base or {}, twice
+
+    def add(self, *, source: Path = TERRAFORM, **variables) -> str:
+        """The key of examples/aks from `source` with `variables` over `base`."""
+        return self._register([str(source), {**self.base, **variables}])
+
+    def _fingerprint(self) -> object:
+        roots = sorted({TERRAFORM, *(Path(src) for src, _ in self.cases.values())})
+        files = {str(f): f.read_text(encoding="utf-8") for root in roots
+                 for f in sorted(root.rglob("*.tf")) if ".terraform" not in f.parts}
+        return [files, self.twice, sorted(map(list, STACK_EDITS.items()))]
+
+    def _compute(self, tmp: Path) -> dict:
+        n = 2 if self.twice else 1
+        cases = [(Path(src), v) for src, v in self.cases.values() for _ in range(n)]
+        got = render_aks_stacks(tmp, cases)
+        out = {}
+        for j, key in enumerate(self.cases):
+            runs = got[n * j:n * j + n]
+            refused = next((r for r in runs if isinstance(r, Refused)), None)
+            if refused is not None:
+                out[key] = {"refused": str(refused)}
+            else:
+                noise = _noise(runs[0], runs[1]) if self.twice else set()
+                out[key] = {"got": runs[0], "noise": sorted(map(list, noise))}
+        return out
+
+    def noise(self, key: str) -> set[tuple]:
+        assert self.twice, "rendered once: no noise to give"
+        return {tuple(p) for p in self._case(key)["noise"]}

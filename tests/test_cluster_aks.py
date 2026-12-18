@@ -7,10 +7,8 @@ each setting through to the module.
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -30,35 +28,44 @@ PRIVATE_WITH_RANGES = "applies only to a public API server"
 WORLD_OPEN = "may not contain a /0"
 
 
-def _cluster(tmp_path: Path, **variables) -> dict:
-    rendered = tr.render_aks_stack_once(tmp_path, {**STACK_REQUIRED, **variables})
-    return rendered["module.cluster"]["render"]["azurerm_kubernetes_cluster.this"]
+STACKS = tr.Stacks("cluster-aks", STACK_REQUIRED)
+EVALS = tr.Evaluations("cluster-aks")
 
 
-def _refusal(tmp_path: Path, **variables) -> str:
-    with pytest.raises(tr.StackRefused) as refused:
-        _cluster(tmp_path, **variables)
-    return " ".join(str(refused.value).split())
+def _stack(key: str) -> dict:
+    return STACKS[key]["module.cluster"]["render"]
 
 
-def _module_variables(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    """`terraform apply` of cluster-aks's variables.tf alone, which runs its
+def _cluster(key: str) -> dict:
+    return _stack(key)["azurerm_kubernetes_cluster.this"]
+
+
+def _refusal(key: str) -> str:
+    errors = STACKS.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return " ".join(errors.split())
+
+
+def _module_variables(**variables) -> str:
+    """The key in EVALS of cluster-aks's variables.tf alone, which runs its
     validations and nothing else."""
-    shutil.copy(conn.AKS / "variables.tf", tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(
-        json.dumps({**conn.AKS_REQUIRED, **variables}), encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return subprocess.run([terraform, f"-chdir={tmp_path}", "apply", "-auto-approve", "-input=false", "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+    return EVALS.add({"variables.tf": (conn.AKS / "variables.tf").read_text(encoding="utf-8")},
+                     **{**conn.AKS_REQUIRED, **variables})
+
+
+def _variables_refused(key: str) -> str | None:
+    errors = EVALS.refused(key)
+    return None if errors is None else " ".join(errors.split())
+
+
+DEFAULTS = STACKS.add()
 
 
 @requires_terraform
-def test_the_defaults_render_the_standard_tier(tmp_path):
+def test_the_defaults_render_the_standard_tier():
     """Free has no financially backed uptime SLA on the API server, and the
     API server is what every governed prompt's hook call depends on."""
-    assert _cluster(tmp_path)["sku_tier"] == "Standard"
+    assert _cluster(DEFAULTS)["sku_tier"] == "Standard"
 
 
 def test_the_example_and_the_module_default_to_the_same_tier():
@@ -68,14 +75,17 @@ def test_the_example_and_the_module_default_to_the_same_tier():
     assert module == example == ["Standard"], (module, example)
 
 
-@requires_terraform
-def test_the_example_passes_the_tier_through(tmp_path):
-    assert _cluster(tmp_path, sku_tier="Free")["sku_tier"] == "Free"
+FREE = STACKS.add(sku_tier="Free")
 
 
 @requires_terraform
-def test_the_defaults_render_a_private_cluster_with_no_local_accounts(tmp_path):
-    cluster = _cluster(tmp_path)
+def test_the_example_passes_the_tier_through():
+    assert _cluster(FREE)["sku_tier"] == "Free"
+
+
+@requires_terraform
+def test_the_defaults_render_a_private_cluster_with_no_local_accounts():
+    cluster = _cluster(DEFAULTS)
     assert cluster["private_cluster_enabled"] is True
     assert cluster["api_server_access_profile"] == []
     assert cluster["local_account_disabled"] is True
@@ -84,67 +94,86 @@ def test_the_defaults_render_a_private_cluster_with_no_local_accounts(tmp_path):
     assert entra["admin_group_object_ids"] == []
 
 
+GROUP = "00000000-0000-0000-0000-00000000000a"
+ADMIN_GROUPS = STACKS.add(entra_admin_group_object_ids=[GROUP])
+
+
 @requires_terraform
-def test_listed_entra_admin_groups_reach_the_cluster(tmp_path):
-    group = "00000000-0000-0000-0000-00000000000a"
-    cluster = _cluster(tmp_path, entra_admin_group_object_ids=[group])
+def test_listed_entra_admin_groups_reach_the_cluster():
+    group = GROUP
+    cluster = _cluster(ADMIN_GROUPS)
     [entra] = cluster["azure_active_directory_role_based_access_control"]
     assert entra["admin_group_object_ids"] == [group]
 
 
+LOCAL_ACCOUNTS = STACKS.add(local_account_disabled=False)
+
+
 @requires_terraform
-def test_local_accounts_left_on_render_no_entra_block(tmp_path):
-    cluster = _cluster(tmp_path, local_account_disabled=False)
+def test_local_accounts_left_on_render_no_entra_block():
+    cluster = _cluster(LOCAL_ACCOUNTS)
     assert cluster["local_account_disabled"] is False
     assert cluster["azure_active_directory_role_based_access_control"] == []
 
 
-@requires_terraform
-def test_a_public_api_server_with_no_ranges_is_refused_at_plan_time(tmp_path):
-    assert PUBLIC_UNRESTRICTED in _refusal(tmp_path, private_cluster_enabled=False)
+PUBLIC = STACKS.add(private_cluster_enabled=False)
+PUBLIC_ACKNOWLEDGED = STACKS.add(private_cluster_enabled=False, allow_unrestricted_public_api_server=True)
 
 
 @requires_terraform
-def test_a_public_api_server_with_no_ranges_renders_once_acknowledged(tmp_path):
-    cluster = _cluster(tmp_path, private_cluster_enabled=False, allow_unrestricted_public_api_server=True)
+def test_a_public_api_server_with_no_ranges_is_refused_at_plan_time():
+    assert PUBLIC_UNRESTRICTED in _refusal(PUBLIC)
+
+
+@requires_terraform
+def test_a_public_api_server_with_no_ranges_renders_once_acknowledged():
+    cluster = _cluster(PUBLIC_ACKNOWLEDGED)
     assert cluster["private_cluster_enabled"] is False
     assert cluster["api_server_access_profile"] == []
 
 
+RANGES = ["203.0.113.0/24", "198.51.100.7/32"]
+PUBLIC_RANGES = STACKS.add(private_cluster_enabled=False, api_server_authorized_ip_ranges=RANGES)
+PRIVATE_RANGES = STACKS.add(api_server_authorized_ip_ranges=["203.0.113.0/24"])
+
+
 @requires_terraform
-def test_a_public_api_server_admits_only_the_listed_ranges(tmp_path):
-    ranges = ["203.0.113.0/24", "198.51.100.7/32"]
-    cluster = _cluster(tmp_path, private_cluster_enabled=False, api_server_authorized_ip_ranges=ranges)
+def test_a_public_api_server_admits_only_the_listed_ranges():
+    ranges = RANGES
+    cluster = _cluster(PUBLIC_RANGES)
     assert cluster["private_cluster_enabled"] is False
     [profile] = cluster["api_server_access_profile"]
     assert sorted(profile["authorized_ip_ranges"]) == sorted(ranges)
 
 
 @requires_terraform
-def test_a_private_cluster_takes_no_authorized_ranges(tmp_path):
-    assert PRIVATE_WITH_RANGES in _refusal(tmp_path, api_server_authorized_ip_ranges=["203.0.113.0/24"])
+def test_a_private_cluster_takes_no_authorized_ranges():
+    assert PRIVATE_WITH_RANGES in _refusal(PRIVATE_RANGES)
+
+
+EVERY_ADDRESS = {cidr: _module_variables(api_server_authorized_ip_ranges=["203.0.113.0/24", cidr])
+                 for cidr in ["0.0.0.0/0", "::/0", "10.0.0.0/0", "0::0/0"]}
+NOT_A_CIDR = _module_variables(api_server_authorized_ip_ranges=["203.0.113.7"])
+LISTED_RANGES = _module_variables(api_server_authorized_ip_ranges=["203.0.113.0/24", "198.51.100.7/32"])
 
 
 @requires_terraform
-@pytest.mark.parametrize("cidr", ["0.0.0.0/0", "::/0", "10.0.0.0/0", "0::0/0"])
-def test_an_authorized_range_cannot_be_every_address(tmp_path, cidr):
-    out = _module_variables(tmp_path, api_server_authorized_ip_ranges=["203.0.113.0/24", cidr])
-    assert out.returncode != 0
-    assert WORLD_OPEN in " ".join(out.stderr.split()), out.stderr
+@pytest.mark.parametrize("cidr", list(EVERY_ADDRESS))
+def test_an_authorized_range_cannot_be_every_address(cidr):
+    errors = _variables_refused(EVERY_ADDRESS[cidr])
+    assert errors is not None and WORLD_OPEN in errors, errors
 
 
 @requires_terraform
-def test_an_authorized_range_must_be_a_cidr(tmp_path):
-    out = _module_variables(tmp_path, api_server_authorized_ip_ranges=["203.0.113.7"])
-    assert out.returncode != 0
-    assert "must be a CIDR block" in " ".join(out.stderr.split()), out.stderr
+def test_an_authorized_range_must_be_a_cidr():
+    errors = _variables_refused(NOT_A_CIDR)
+    assert errors is not None and "must be a CIDR block" in errors, errors
 
 
 @requires_terraform
-def test_listed_ranges_pass_the_variable_checks(tmp_path):
+def test_listed_ranges_pass_the_variable_checks():
     """The /0 check refuses only a /0."""
-    out = _module_variables(tmp_path, api_server_authorized_ip_ranges=["203.0.113.0/24", "198.51.100.7/32"])
-    assert out.returncode == 0, out.stderr
+    assert _variables_refused(LISTED_RANGES) is None, _variables_refused(LISTED_RANGES)
 
 
 # --- reaching a private cluster ------------------------------------------
@@ -166,13 +195,9 @@ CONTROL_PLANE_PRINCIPAL = "55555555-0000-0000-0000-000000000000"
 BEFORE_SUBNET = Path(__file__).resolve().parent / "pinned" / "aks-baseline"
 
 
-def _stack(tmp_path: Path, **variables) -> dict:
-    return tr.render_aks_stack_once(tmp_path, {**STACK_REQUIRED, **variables})["module.cluster"]["render"]
-
-
 @requires_terraform
-def test_without_a_subnet_the_cluster_keeps_its_system_assigned_identity(tmp_path):
-    rendered = _stack(tmp_path)
+def test_without_a_subnet_the_cluster_keeps_its_system_assigned_identity():
+    rendered = _stack(DEFAULTS)
     cluster = rendered["azurerm_kubernetes_cluster.this"]
     assert [i["type"] for i in cluster["identity"]] == ["SystemAssigned"]
     assert cluster["default_node_pool"][0]["vnet_subnet_id"] is None
@@ -181,35 +206,38 @@ def test_without_a_subnet_the_cluster_keeps_its_system_assigned_identity(tmp_pat
 
 
 @requires_terraform
-def test_the_cluster_states_manual_provisioning_and_its_default_node_pools(tmp_path):
+def test_the_cluster_states_manual_provisioning_and_its_default_node_pools():
     """Both written out, so a change in azurerm's defaults cannot change an
     existing cluster."""
-    cluster = _stack(tmp_path)["azurerm_kubernetes_cluster.this"]
+    cluster = _cluster(DEFAULTS)
     assert [(p["mode"], p["default_node_pools"])
             for p in cluster["node_provisioning_profile"]] == [("Manual", "Auto")]
 
 
+BEFORE = tr.Stacks("cluster-aks-before-subnet", STACK_REQUIRED, twice=True)
+OLD, NEW = BEFORE.add(source=BEFORE_SUBNET), BEFORE.add()
+
+
 @requires_terraform
-def test_without_a_subnet_the_plan_is_what_it_was_before_the_option(tmp_path):
+def test_without_a_subnet_the_plan_is_what_it_was_before_the_option():
     """So an existing cluster is not replaced. Mutation: switch the identity
     type, or set any network_profile range, with vnet_subnet_id unset."""
-    source = BEFORE_SUBNET
-
-    def cluster(name, **kw):
-        return tr.render_aks_stack_once(tmp_path / name, STACK_REQUIRED, **kw)[
-            "module.cluster"]["render"]
-
-    old, old_again = cluster("old", source=source), cluster("old2", source=source)
-    new, new_again = cluster("new"), cluster("new2")
-    noise = tr._noise(old, old_again) | tr._noise(new, new_again)
+    old, new = (BEFORE[k]["module.cluster"]["render"] for k in (OLD, NEW))
+    prefix = ("module.cluster", "render")
+    noise = {p[len(prefix):] for p in BEFORE.noise(OLD) | BEFORE.noise(NEW) if p[:len(prefix)] == prefix}
     assert tr.diff(old, new, noise) == []
 
 
+WITH_SUBNET = STACKS.add(vnet_subnet_id=SUBNET)
+SERVICE_RANGE = STACKS.add(vnet_subnet_id=SUBNET, pod_cidr="192.168.0.0/16",
+                           service_cidr="172.16.0.0/16", dns_service_ip="172.16.0.10")
+
+
 @requires_terraform
-def test_a_subnet_puts_the_nodes_there_under_a_user_assigned_control_plane(tmp_path):
+def test_a_subnet_puts_the_nodes_there_under_a_user_assigned_control_plane():
     """Mutation: grant the role on the VNet, to another principal, or create
     the cluster before the assignment."""
-    rendered = _stack(tmp_path, vnet_subnet_id=SUBNET)
+    rendered = _stack(WITH_SUBNET)
     cluster = rendered["azurerm_kubernetes_cluster.this"]
     [identity] = rendered["azurerm_user_assigned_identity.control_plane"]
     [grant] = rendered["azurerm_role_assignment.control_plane_subnet"]
@@ -225,40 +253,46 @@ def test_a_subnet_puts_the_nodes_there_under_a_user_assigned_control_plane(tmp_p
 
 
 @requires_terraform
-def test_the_service_range_and_its_dns_address_reach_the_cluster(tmp_path):
-    cluster = _stack(tmp_path, vnet_subnet_id=SUBNET, pod_cidr="192.168.0.0/16",
-                     service_cidr="172.16.0.0/16", dns_service_ip="172.16.0.10")[
-        "azurerm_kubernetes_cluster.this"]
+def test_the_service_range_and_its_dns_address_reach_the_cluster():
+    cluster = _cluster(SERVICE_RANGE)
     [profile] = cluster["network_profile"]
     assert (profile["pod_cidr"], profile["service_cidr"], profile["dns_service_ip"]) == (
         "192.168.0.0/16", "172.16.0.0/16", "172.16.0.10")
 
 
+DNS_REFUSALS = {id_: (STACKS.add(**variables), refusal) for id_, variables, refusal in [
+    ("range-alone", {"service_cidr": "172.16.0.0/16"}, "are set together"),
+    ("address-alone", {"dns_service_ip": "172.16.0.10"}, "are set together"),
+    ("address-outside", {"service_cidr": "172.16.0.0/16", "dns_service_ip": "172.17.0.10"}, "inside service_cidr"),
+    ("network-address", {"service_cidr": "172.16.0.0/16", "dns_service_ip": "172.16.0.0"}, "inside service_cidr"),
+]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("variables, refusal", [
-    ({"service_cidr": "172.16.0.0/16"}, "are set together"),
-    ({"dns_service_ip": "172.16.0.10"}, "are set together"),
-    ({"service_cidr": "172.16.0.0/16", "dns_service_ip": "172.17.0.10"}, "inside service_cidr"),
-    ({"service_cidr": "172.16.0.0/16", "dns_service_ip": "172.16.0.0"}, "inside service_cidr"),
-], ids=["range-alone", "address-alone", "address-outside", "network-address"])
-def test_the_dns_address_must_come_with_its_range_and_inside_it(tmp_path, variables, refusal):
+@pytest.mark.parametrize("case", list(DNS_REFUSALS))
+def test_the_dns_address_must_come_with_its_range_and_inside_it(case):
     """Mutation: drop either precondition."""
-    assert refusal in _refusal(tmp_path, **variables)
+    key, refusal = DNS_REFUSALS[case]
+    assert refusal in _refusal(key)
+
+
+SUBNET_IDS = {id_: (_module_variables(vnet_subnet_id=subnet), ok) for id_, subnet, ok in [
+    ("subnet", SUBNET, True),
+    ("lowercase-segment", SUBNET.replace("resourceGroups", "resourcegroups"), True),
+    ("vnet", "/subscriptions/0/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-corp",
+     False),
+    ("name", "aks", False),
+]}
 
 
 @requires_terraform
-@pytest.mark.parametrize("subnet, ok", [
-    (SUBNET, True),
-    (SUBNET.replace("resourceGroups", "resourcegroups"), True),
-    ("/subscriptions/0/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-corp",
-     False),
-    ("aks", False),
-], ids=["subnet", "lowercase-segment", "vnet", "name"])
-def test_vnet_subnet_id_must_be_a_subnet_resource_id(tmp_path, subnet, ok):
-    out = _module_variables(tmp_path, vnet_subnet_id=subnet)
-    assert (out.returncode == 0) == ok, out.stderr
+@pytest.mark.parametrize("case", list(SUBNET_IDS))
+def test_vnet_subnet_id_must_be_a_subnet_resource_id(case):
+    key, ok = SUBNET_IDS[case]
+    errors = _variables_refused(key)
+    assert (errors is None) == ok, errors
     if not ok:
-        assert "must be a subnet's resource id" in " ".join(out.stderr.split())
+        assert "must be a subnet's resource id" in errors
 
 
 def test_the_example_declares_the_network_variables_with_the_module_s_defaults():
