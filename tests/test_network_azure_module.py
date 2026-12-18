@@ -9,23 +9,19 @@ from __future__ import annotations
 import shutil
 
 import pytest
-from terraform_render import _azure, module, plugin_dir, render_once
+from terraform_render import Renders, _azure
 
 terraform = shutil.which("terraform")
 pytestmark = pytest.mark.skipif(terraform is None, reason="terraform is not installed")
 
-NETWORK = module("network-azure")
 VARIABLES = {"resource_group_name": "rg", "location": "centralus"}
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = Renders("network-azure", VARIABLES, providers=["azurerm"], mock_data={}, overrides=_azure)
+DEFAULT = RENDERED.add()
 
 
-def _render(tmp_path, **over) -> dict:
-    return render_once(tmp_path / "network-azure", NETWORK, {**VARIABLES, **over},
-                       providers=["azurerm"], mock_data={}, overrides=_azure,
-                       plugins=plugin_dir(NETWORK))
-
-
-def test_the_agc_subnet_is_a_delegated_slash_24_beside_the_nodes(tmp_path):
-    rendered = _render(tmp_path)
+def test_the_agc_subnet_is_a_delegated_slash_24_beside_the_nodes():
+    rendered = RENDERED[DEFAULT]
     vnet = rendered["azurerm_virtual_network.this"]
     nodes = rendered["azurerm_subnet.nodes"]
     agc = rendered["azurerm_subnet.agc"]
@@ -39,13 +35,14 @@ def test_the_agc_subnet_is_a_delegated_slash_24_beside_the_nodes(tmp_path):
     assert service["name"] == "Microsoft.ServiceNetworking/trafficControllers"
 
 
-def test_the_default_space_avoids_aks_service_and_pod_defaults(tmp_path):
-    rendered = _render(tmp_path)
+def test_the_default_space_avoids_aks_service_and_pod_defaults():
+    rendered = RENDERED[DEFAULT]
     for prefix in rendered["azurerm_virtual_network.this"]["address_space"]:
         assert not prefix.startswith(("10.0.", "10.244.")), prefix
 
 
-@pytest.mark.parametrize("prefix", ["10.240.8.0/23", "10.240.8.0/25", "not-a-cidr"])
-def test_an_agc_subnet_other_than_a_slash_24_is_refused(tmp_path, prefix):
+@pytest.mark.parametrize("key", [pytest.param(RENDERED.add(agc_subnet_prefix=prefix), id=prefix)
+                                 for prefix in ["10.240.8.0/23", "10.240.8.0/25", "not-a-cidr"]])
+def test_an_agc_subnet_other_than_a_slash_24_is_refused(key):
     with pytest.raises(AssertionError, match="agc_subnet_prefix must be a /24"):
-        _render(tmp_path, agc_subnet_prefix=prefix)
+        RENDERED[key]

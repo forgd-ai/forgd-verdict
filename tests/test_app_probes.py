@@ -54,6 +54,10 @@ READY_LOCAL = 'ready_path = var.dashboard_admins_enabled ? "/readyz" : "/healthz
 BACKWARDS = [("on-healthz", READY_LOCAL.replace('"/readyz"', '"/healthz"'), True),
              ("off-readyz", READY_LOCAL.replace('"/healthz"', '"/readyz"'), False)]
 DAEMON_ROLES = {"verdict", "collector", "intake"}
+# Every unedited rendering a test below reads: one `terraform test` per module.
+ECS = terraform_render.Renders("app-ecs")
+ACA = terraform_render.Renders("app-aca")
+CLOUDRUN = terraform_render.Renders("app-cloudrun")
 
 
 def _render_mutated(tmp: Path, name: str, variables: dict, now: str, then: str,
@@ -131,15 +135,17 @@ def ecs_problems(rendered: dict, on: bool = False) -> list[str]:
     return problems
 
 
+ECS_SERVICES = {"verdict", "collector", "dashboard", "connector"}
+
+
 @requires_terraform
-@pytest.mark.parametrize("variables,services", [
-    (ecs_admins.RENDER, {"verdict", "collector", "dashboard", "intake", "connector"}),
-    (ecs_admins.NO_INTAKE, {"verdict", "collector", "dashboard", "connector"}),
-], ids=["intake", "no-intake"])
-@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
-def test_ecs_gates_every_service_on_its_readiness_path(tmp_path, variables, services, on):
-    rendered = terraform_render.render_module(tmp_path, "app-ecs",
-                                              {**variables, **(ecs_admins.ON if on else {})})
+@pytest.mark.parametrize("key,services,on", [
+    pytest.param(ECS.add(**variables, **(ecs_admins.ON if on else {})), services, on, id=f"{name}-{state}")
+    for name, variables, services in [("intake", ecs_admins.RENDER, ECS_SERVICES | {"intake"}),
+                                      ("no-intake", ecs_admins.NO_INTAKE, ECS_SERVICES)]
+    for state, on in [("off", False), ("on", True)]])
+def test_ecs_gates_every_service_on_its_readiness_path(key, services, on):
+    rendered = ECS[key]
     assert set(_instances(rendered, "aws_lb_target_group.this")) == services
     assert ecs_problems(rendered, on) == []
 
@@ -192,10 +198,12 @@ def aca_problems(rendered: dict, on: bool = False) -> list[str]:
 
 
 @requires_terraform
-@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
-def test_aca_gates_every_container_app_with_ingress_on_its_readiness_path(tmp_path, on):
-    variables = {**aca_admins.RENDER, **(aca_admins.RENDER_ON if on else {})}
-    rendered = terraform_render.render_module(tmp_path, "app-aca", variables)
+@pytest.mark.parametrize(("on", "key"), [
+    pytest.param(False, ACA.add(**aca_admins.RENDER), id="off"),
+    pytest.param(True, ACA.add(**aca_admins.RENDER, **aca_admins.RENDER_ON), id="on"),
+])
+def test_aca_gates_every_container_app_with_ingress_on_its_readiness_path(on, key):
+    rendered = ACA[key]
     served = {n for n, v in _by_name(rendered, "azurerm_container_app").items() if v.get("ingress")}
     assert served == {"verdict", "collector", "dashboard", "connector"}
     assert aca_problems(rendered, on) == []
@@ -253,12 +261,12 @@ def cloudrun_problems(rendered: dict, on: bool = False) -> list[str]:
 
 
 @requires_terraform
-@pytest.mark.parametrize("variables,services", [
-    (cloudrun_admins.RENDER, {"verdict", "collector", "dashboard", "intake", "connector"}),
-    (cloudrun_admins.NO_INTAKE, {"verdict", "collector", "dashboard", "connector"}),
+@pytest.mark.parametrize("key,services", [
+    (CLOUDRUN.add(**cloudrun_admins.RENDER), {"verdict", "collector", "dashboard", "intake", "connector"}),
+    (CLOUDRUN.add(**cloudrun_admins.NO_INTAKE), {"verdict", "collector", "dashboard", "connector"}),
 ], ids=["intake", "no-intake"])
-def test_cloudrun_gates_every_service_on_healthz(tmp_path, variables, services):
-    rendered = terraform_render.render_module(tmp_path, "app-cloudrun", variables)
+def test_cloudrun_gates_every_service_on_healthz(key, services):
+    rendered = CLOUDRUN[key]
     found = set(_by_name(rendered, "google_cloud_run_v2_service"))
     assert found == services
     assert cloudrun_problems(rendered) == []

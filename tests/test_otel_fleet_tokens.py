@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 
 import pytest
-import terraform_render
+import test_app_aca_admins as aca
+import test_app_cloudrun as cloudrun
+import test_app_ecs as ecs
+from terraform_render import Renders
 from test_app_aca import requires_terraform
 from test_helm_chart import env_of, helm, pod_specs, render, render_error
 
@@ -68,67 +71,75 @@ def test_a_helm_token_for_neither_an_org_nor_a_fleet_is_still_refused():
 
 # -- the Terraform modules ----------------------------------------------------
 
-def _aca(tmp_path, **variables):
-    from test_app_aca_admins import RENDER
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **variables})
+def _aca(rendered: dict) -> set[str]:
     [template] = rendered["azurerm_container_app.collector"]["template"]
     [container] = template["container"]
     return {e["name"] for e in container["env"]}
 
 
-def _cloudrun(tmp_path, **variables):
-    from test_app_cloudrun import REQUIRED
-    rendered = terraform_render.render_module(tmp_path, "app-cloudrun", {**REQUIRED, **variables})
+def _cloudrun(rendered: dict) -> set[str]:
     [template] = rendered["google_cloud_run_v2_service.collector"]["template"]
     [container] = template["containers"]
     return {e["name"] for e in container["env"]}
 
 
-def _ecs(tmp_path, **variables):
-    from test_app_ecs import REQUIRED
-    rendered = terraform_render.render_module(tmp_path, "app-ecs", {**REQUIRED, **variables})
+def _ecs(rendered: dict) -> set[str]:
     [container] = json.loads(rendered["aws_ecs_task_definition.collector"]["container_definitions"])
     return {s["name"] for s in container["secrets"]} | {e["name"] for e in container["environment"]}
 
 
+# Every rendering a test below reads: one `terraform test` per module.
 MODULES = {
-    "app-aca": (_aca, "otel_tokens", lambda name: TOKEN),
-    "app-cloudrun": (_cloudrun, "otel_token_secret_ids", lambda name: f"projects/p/secrets/otel-{name}"),
-    "app-ecs": (_ecs, "otel_token_secret_arns",
+    "app-aca": (Renders("app-aca", aca.RENDER), _aca, "otel_tokens", lambda name: TOKEN),
+    "app-cloudrun": (Renders("app-cloudrun", cloudrun.REQUIRED), _cloudrun, "otel_token_secret_ids",
+                     lambda name: f"projects/p/secrets/otel-{name}"),
+    "app-ecs": (Renders("app-ecs", ecs.REQUIRED), _ecs, "otel_token_secret_arns",
                 lambda name: f"arn:aws:secretsmanager:us-east-1:123456789012:secret:otel-{name}-AbCdEf"),
 }
 
 
-def _module(module, tmp_path, tokens, fleets, org_ids=None):
-    render_, var, value = MODULES[module]
-    return render_(tmp_path, org_ids=org_ids if org_ids is not None else {"prod": PROD, "dev": DEV},
-                   **{var: {n: value(n) for n in tokens}}, otel_fleets=fleets)
+def _module(module, tokens, fleets, org_ids=None) -> str:
+    """The key, in the module's Renders, of the case with these tokens and fleets."""
+    renders, _, var, value = MODULES[module]
+    return renders.add(org_ids=org_ids if org_ids is not None else {"prod": PROD, "dev": DEV},
+                       **{var: {n: value(n) for n in tokens}}, otel_fleets=fleets)
+
+
+def _names(module, key: str) -> set[str]:
+    renders, names, _, _ = MODULES[module]
+    return names(renders[key])
 
 
 @requires_terraform
-@pytest.mark.parametrize("module", MODULES)
-def test_a_module_fleet_token_renders_one_variable_for_its_orgs(tmp_path, module):
-    names = _module(module, tmp_path, ["prod", "laptops"], {"laptops": ["prod", "dev"]})
+@pytest.mark.parametrize(("module", "key"), [
+    pytest.param(m, _module(m, ["prod", "laptops"], {"laptops": ["prod", "dev"]}), id=m) for m in MODULES])
+def test_a_module_fleet_token_renders_one_variable_for_its_orgs(module, key):
+    names = _names(module, key)
     assert {"FORGD_OTEL_TOKEN_LAPTOPS", "FORGD_OTEL_TOKEN_PROD",
             "FORGD_ORG_ID_PROD", "FORGD_ORG_ID_DEV"} <= names
 
 
+UNBOUND = [
+    ("unknown-org", ["laptops"], {"laptops": ["prod", "eu"]},
+     "otel_fleets.laptops names eu, which has no non-empty org_ids entry"),
+    ("uuid-literal", ["laptops"], {"laptops": [PROD]}, "otel_fleets.laptops lists an org id"),
+    ("no-token", ["prod"], {"laptops": ["prod"]}, "otel_fleets.laptops has no token in"),
+    ("named-like-an-org", ["prod"], {"prod": ["dev"]}, "otel_fleets.prod has the name of an org_ids entry"),
+    ("empty", ["laptops"], {"laptops": []}, "otel_fleets.laptops names no org"),
+]
+
+
 @requires_terraform
-@pytest.mark.parametrize("module", MODULES)
-@pytest.mark.parametrize(("tokens", "fleets", "message"), [
-    (["laptops"], {"laptops": ["prod", "eu"]}, "otel_fleets.laptops names eu, which has no non-empty org_ids entry"),
-    (["laptops"], {"laptops": [PROD]}, "otel_fleets.laptops lists an org id"),
-    (["prod"], {"laptops": ["prod"]}, "otel_fleets.laptops has no token in"),
-    (["prod"], {"prod": ["dev"]}, "otel_fleets.prod has the name of an org_ids entry"),
-    (["laptops"], {"laptops": []}, "otel_fleets.laptops names no org"),
-], ids=["unknown-org", "uuid-literal", "no-token", "named-like-an-org", "empty"])
-def test_a_module_fleet_not_bound_to_configured_orgs_is_refused(tmp_path, module, tokens, fleets, message):
+@pytest.mark.parametrize(("module", "key", "message"), [
+    pytest.param(m, _module(m, tokens, fleets), message, id=f"{case}-{m}")
+    for m in MODULES for case, tokens, fleets, message in UNBOUND])
+def test_a_module_fleet_not_bound_to_configured_orgs_is_refused(module, key, message):
     with pytest.raises(AssertionError, match=message):
-        _module(module, tmp_path, tokens, fleets)
+        _names(module, key)
 
 
 @requires_terraform
-@pytest.mark.parametrize("module", MODULES)
-def test_a_module_token_for_neither_an_org_nor_a_fleet_is_still_refused(tmp_path, module):
+@pytest.mark.parametrize(("module", "key"), [pytest.param(m, _module(m, ["laptops"], {}), id=m) for m in MODULES])
+def test_a_module_token_for_neither_an_org_nor_a_fleet_is_still_refused(module, key):
     with pytest.raises(AssertionError, match=r"\.laptops has no non-empty org_ids entry"):
-        _module(module, tmp_path, ["laptops"], {})
+        _names(module, key)

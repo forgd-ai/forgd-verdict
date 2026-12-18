@@ -31,12 +31,14 @@ ADMIN_REF = re.compile(r"var\.(dashboard_admins_enabled|control_identity_id|cont
 FORM_KEY = "0123456789abcdef0123456789abcdef"  # gitleaks:allow (a made-up test key)
 
 
-def _public_key() -> str:
-    """A made-up Ed25519 public key, as FORGD_OVERRIDES_VERIFY_KEY lists one."""
-    return encode(Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+def _public_key(seed: int) -> str:
+    """A made-up Ed25519 public key, as FORGD_OVERRIDES_VERIFY_KEY lists one,
+    the same on every run."""
+    private = Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+    return encode(private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
 
 
-VERIFY_KEYS = [_public_key(), _public_key()]
+VERIFY_KEYS = [_public_key(1), _public_key(2)]
 SIGNING_SECRET_ID = "https://kv-example.vault.azure.net/secrets/signing"
 ON = {"dashboard_admins_enabled": True, "control_identity_id": "/subscriptions/0/rg/control",
       "control_client_id": "control-client", "dashboard_form_key": FORM_KEY,
@@ -386,6 +388,13 @@ RENDER = {
 RENDER_ON = {**ON, "control_identity_id": _mi("control"),
              "overrides_writer_identities": [RENDER["identity_principal_id"],
                                              "00000000-0000-0000-0000-00000000000a"]}
+# RENDER_ON with dashboard_admins_enabled left at its default.
+LEFT_SET = {k: v for k, v in RENDER_ON.items() if k != "dashboard_admins_enabled"}
+
+# Every rendering a test below reads, in one `terraform test`.
+RENDERED = terraform_render.Renders("app-aca", RENDER)
+ADMINS_ON = RENDERED.add(**RENDER_ON)
+OFF = {False: RENDERED.add(), True: RENDERED.add(**LEFT_SET)}
 
 
 def _containers(rendered: dict) -> dict[str, dict]:
@@ -409,10 +418,9 @@ def _containers(rendered: dict) -> dict[str, dict]:
 
 
 @requires_terraform
-def test_on_every_container_has_overrides_enabled(tmp_path):
+def test_on_every_container_has_overrides_enabled():
     """Mutation: drop overrides_env from base_env, or from one role's env."""
-    containers = _containers(terraform_render.render_module(
-        tmp_path, "app-aca", {**RENDER, **RENDER_ON}))
+    containers = _containers(RENDERED[ADMINS_ON])
     assert len(containers) >= 5, sorted(containers)
     for name, c in containers.items():
         env = [e for e in c["env"] if e["name"] == ENABLED]
@@ -436,10 +444,9 @@ def test_off_no_resource_has_overrides_enabled_and_the_plan_is_the_baseline(tmp_
 
     Mutation: set FORGD_OVERRIDES_ENABLED or FORGD_OVERRIDES_WRITER_ROLES
     whatever dashboard_admins_enabled says."""
-    current = {k: v for k, v in RENDER_ON.items() if k != "dashboard_admins_enabled"} \
-        if left_set else {}
+    current = LEFT_SET if left_set else {}
     assert terraform_render.off_versus_baseline(tmp_path, "app-aca", RENDER, current) == OTEL_TOKEN_SECRET_PER_ORG
-    rendered = terraform_render.render_module(tmp_path / "off", "app-aca", {**RENDER, **current})
+    rendered = RENDERED[OFF[left_set]]
     assert _containers(rendered)
     for name in (ENABLED, WRITER_ROLES, VERIFY_KEY, SIGNING_KEY, SIGNING_SECRET):
         assert name not in json.dumps(rendered), name
@@ -498,14 +505,14 @@ def _envs(rendered: dict) -> dict[str, dict[str, str]]:
 
 
 @requires_terraform
-def test_on_every_container_has_the_writer_roles_the_module_deploys(tmp_path):
+def test_on_every_container_has_the_writer_roles_the_module_deploys():
     """Container Apps always runs verdict, collector and ingest, and has no
     intake. All three run as the one store identity, so only verdict is
     listed and ingest never is.
 
     Mutation: list a role the module does not deploy, or ingest beside a
     long-running role on the same identity."""
-    envs = _envs(terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **RENDER_ON}))
+    envs = _envs(RENDERED[ADMINS_ON])
     assert len(envs) >= 5, sorted(envs)
     assert {e["FORGD_ROLE"] for e in envs.values()} == {"server", "collect", "dashboard", "connector", "ingest"}
     assert writer_roles_problems(envs) == []
@@ -547,10 +554,10 @@ EVIDENCE = ("FORGD_OVERRIDES_WRITER_IDENTITIES", "FORGD_OVERRIDES_STORAGE_ACCOUN
 
 
 @requires_terraform
-def test_on_only_the_dashboard_gets_the_writer_identities_and_account(tmp_path):
+def test_on_only_the_dashboard_gets_the_writer_identities_and_account():
     """Mutation: give every role the variables, or render an identity list
     other than the store output's."""
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **RENDER_ON})
+    rendered = RENDERED[ADMINS_ON]
     found = {name: {e["name"]: e["value"] for e in c["env"] if e["name"] in EVIDENCE}
              for name, c in _containers(rendered).items()}
     dashboard = {n: v for n, v in found.items() if n.startswith("azurerm_container_app.dashboard.")}
@@ -561,9 +568,8 @@ def test_on_only_the_dashboard_gets_the_writer_identities_and_account(tmp_path):
 
 
 @requires_terraform
-def test_off_no_container_gets_the_lockout_inputs(tmp_path):
-    current = {k: v for k, v in RENDER_ON.items() if k != "dashboard_admins_enabled"}
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **current})
+def test_off_no_container_gets_the_lockout_inputs():
+    rendered = RENDERED[OFF[True]]
     assert not any(e in json.dumps(rendered) for e in EVIDENCE)
 
 
@@ -584,10 +590,10 @@ def _secrets(rendered: dict) -> dict[str, list[dict]]:
 
 
 @requires_terraform
-def test_on_only_the_dashboard_gets_the_signing_key_from_key_vault(tmp_path):
+def test_on_only_the_dashboard_gets_the_signing_key_from_key_vault():
     """Mutation: give the verdict server the secret or the env, or read the
     reference with the reader identity."""
-    rendered = terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **RENDER_ON})
+    rendered = RENDERED[ADMINS_ON]
     secrets = _secrets(rendered)
     assert set(secrets) == {"azurerm_container_app.verdict", "azurerm_container_app.collector",
                             "azurerm_container_app.dashboard", "azurerm_container_app_job.ingest",
@@ -606,10 +612,10 @@ def test_on_only_the_dashboard_gets_the_signing_key_from_key_vault(tmp_path):
 
 
 @requires_terraform
-def test_on_every_container_has_the_verify_keys(tmp_path):
+def test_on_every_container_has_the_verify_keys():
     """Mutation: drop FORGD_OVERRIDES_VERIFY_KEY from overrides_env, join
     only the first key, or filter it out of one role's env."""
-    containers = _containers(terraform_render.render_module(tmp_path, "app-aca", {**RENDER, **RENDER_ON}))
+    containers = _containers(RENDERED[ADMINS_ON])
     roles = {n: next(e["value"] for e in c["env"] if e["name"] == "FORGD_ROLE") for n, c in containers.items()}
     assert sorted(roles.values()) == ["collect", "connector", "dashboard", "ingest", "server"], roles
     for name, c in containers.items():
