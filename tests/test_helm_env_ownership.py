@@ -102,7 +102,7 @@ def _refused(key: str, *extra: str) -> str:
     return err
 
 
-# -- FV2-M10: extraEnv cannot replace what the chart checked -----------------
+# -- extraEnv cannot replace what the chart checked ---------------------------
 
 def test_extra_env_cannot_flip_the_dashboard_to_an_unchecked_trusted_header():
     err = render_error(
@@ -187,7 +187,7 @@ def test_unowned_extra_env_keys_still_render(key):
         assert env_of(spec)[key]["value"] == "1", role
 
 
-# -- FV2-M11: sink bearers and shared headers have a Secret path -------------
+# -- sink bearers and shared headers have a Secret path -----------------------
 
 @pytest.mark.parametrize("key", ["FORGD_SINK_TOKEN_SIEM", "forgd_sink_token_siem", "FORGD_SHARED_HEADER",
                                  "FORGD_SHARED_HEADER_EDGE"])
@@ -350,7 +350,7 @@ def test_every_policy_credential_has_a_chart_secret_key_or_is_laptop_only():
         assert _scope(key) or _scope(key + "x"), key
 
 
-# -- FV2-M12: an open dashboard is never routed ------------------------------
+# -- an open dashboard is never routed ----------------------------------------
 
 def _dashboard_routes(docs: list[dict]) -> list[str]:
     out = []

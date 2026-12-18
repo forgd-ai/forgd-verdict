@@ -128,6 +128,18 @@ def test_an_expired_token_is_refused(cfg, key):
         verify(cfg, token(key, exp=int(time.time()) - 10))
 
 
+def test_a_token_not_yet_valid_is_refused(cfg, key):
+    """An `nbf` an hour ahead, a value `_timestamp` accepts, so only the
+    comparison with now can refuse it."""
+    now = int(time.time())
+    with pytest.raises(AuthError, match="not yet valid"):
+        verify(cfg, token(key, nbf=now + 3600, exp=now + 7200))
+
+
+def test_a_token_already_valid_verifies(cfg, key):
+    verify(cfg, token(key, nbf=int(time.time()) - 10))
+
+
 @pytest.mark.parametrize("raw", [
     {"issuer": ISS, "audience": CLIENT},                              # no ARN
     {"alb_arn": ARN, "audience": CLIENT},                             # no issuer
