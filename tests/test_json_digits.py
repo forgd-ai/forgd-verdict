@@ -53,7 +53,7 @@ async def test_the_server_scans_a_frame_holding_an_integer_over_the_limit(tmp_pa
 
 
 def test_an_otlp_body_holding_an_integer_over_the_limit_decodes():
-    from test_otel_payload import RESOURCE, logs_json
+    from otlp_payloads import RESOURCE, logs_json
 
     from forgd_verdict.otel.payload import decode
 

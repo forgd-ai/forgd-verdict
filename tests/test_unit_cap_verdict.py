@@ -130,7 +130,7 @@ async def test_the_server_denies_a_frame_over_the_unit_cap(tmp_path, first, reas
 def _capped_otel_records() -> list:
     """One log record whose MAX_SCAN_UNITS + 1 short attributes cap the
     collector's scan of it."""
-    from test_otel_payload import RESOURCE, logs_json
+    from otlp_payloads import RESOURCE, logs_json
 
     attributes = {"event.name": "claude_code.user_prompt", "session.id": "s",
                   "prompt": f"key {FAKE_AWS_KEY}"}

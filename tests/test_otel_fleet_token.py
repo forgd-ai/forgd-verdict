@@ -14,7 +14,7 @@ import textwrap
 
 import pytest
 from conftest import ASGIClient
-from test_otel_payload import logs_json
+from otlp_payloads import logs_json
 
 from forgd_verdict.otel.app import Collector
 from forgd_verdict.policy import load_policy

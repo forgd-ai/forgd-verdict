@@ -12,7 +12,7 @@ import logging
 
 import pytest
 from conftest import ASGIClient
-from test_otel_payload import RESOURCE, logs_json, logs_protobuf, traces_json
+from otlp_payloads import RESOURCE, logs_json, logs_protobuf, traces_json
 
 from forgd_verdict.otel import SURFACE_CODE
 from forgd_verdict.otel.app import Collector
@@ -726,7 +726,7 @@ def test_two_orgs_with_their_own_tokens_start(tmp_path, monkeypatch):
 async def test_an_export_past_the_decode_budget_is_refused_whole(collector):
     """Nothing from a body refused part-way through decoding is recorded,
     including a finding in a record decoded before the budget ran out."""
-    from test_otel_payload import amplified_logs
+    from otlp_payloads import amplified_logs
 
     body = json.loads(amplified_logs("json", 40, 1))
     recs = body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
@@ -747,7 +747,7 @@ async def test_an_export_over_the_record_cap_is_refused_whole(collector):
     tail was never scanned. The whole batch is refused, retryably, and
     nothing in it is recorded -- including a finding in the part that
     would have fit."""
-    from test_otel_payload import _log_batch
+    from otlp_payloads import _log_batch
 
     from forgd_verdict.otel.payload import MAX_RECORDS
 
@@ -765,7 +765,7 @@ async def test_an_export_over_the_record_cap_is_refused_whole(collector):
 
 
 async def test_an_export_at_the_record_cap_is_accepted(collector):
-    from test_otel_payload import _log_batch
+    from otlp_payloads import _log_batch
 
     from forgd_verdict.otel.payload import MAX_RECORDS
 
@@ -898,7 +898,7 @@ async def test_json_nested_past_the_recursion_limit_is_400(collector):
 
 
 async def test_a_deeply_nested_protobuf_value_is_cut_at_max_depth(collector):
-    from test_otel_payload import _attrs, _len_field, _str_field
+    from otlp_payloads import _attrs, _len_field, _str_field
 
     value = _str_field(1, "leaf")
     for _ in range(2_000):

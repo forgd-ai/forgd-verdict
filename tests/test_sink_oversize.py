@@ -15,7 +15,7 @@ import textwrap
 
 import pytest
 from conftest import ASGIClient
-from test_otel_payload import _kv, _len_field, _str_field
+from otlp_payloads import _kv, _len_field, _str_field
 from test_sink_late import FakeNER
 
 from forgd_verdict.otel.app import Collector

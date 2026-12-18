@@ -110,7 +110,7 @@ def test_random_json_shapes_raise_only_decode_errors():
 
 
 def test_mutated_protobuf_raises_only_decode_errors():
-    from test_otel_payload import logs_protobuf
+    from otlp_payloads import logs_protobuf
 
     rng = random.Random(11)
     base = logs_protobuf([{"attributes": {"event.name": "x", "prompt": "hello"},

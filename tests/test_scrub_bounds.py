@@ -18,9 +18,9 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import WHSEC, ASGIClient, frame, make_policy, sign
+from otlp_payloads import RESOURCE, logs_json
 from test_otel_collector import auth
 from test_otel_collector import make_policy as collector_policy
-from test_otel_payload import RESOURCE, logs_json
 
 from forgd_verdict import core
 from forgd_verdict.core import REDACTED, _scrub_names, decide, scan

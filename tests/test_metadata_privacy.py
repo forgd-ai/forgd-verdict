@@ -311,7 +311,7 @@ def _otel_policy(**otel) -> Policy:
 
 
 def _otel_batch(value: str, encode):
-    from test_otel_payload import logs_json, logs_protobuf
+    from otlp_payloads import logs_json, logs_protobuf
 
     attributes = {"event.name": "claude_code.user_prompt", "prompt": "hello there"}
     attributes.update({k: value for k in OTEL_POSITIONS if k != "service.name"})
@@ -326,7 +326,7 @@ def _otel_batch(value: str, encode):
 @pytest.mark.parametrize("name", sorted(FIXTURES))
 async def test_the_collector_keeps_metadata_out_of_every_sink(name, encode, tmp_path,
                                                               monkeypatch, caplog, capsys):
-    from test_otel_payload import logs_json
+    from otlp_payloads import logs_json
 
     from forgd_verdict.otel.app import Collector
 

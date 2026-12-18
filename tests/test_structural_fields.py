@@ -122,7 +122,7 @@ def test_a_real_tool_use_id_raises_no_entropy_finding():
 
 
 def _otel(records: list[dict]):
-    from test_otel_payload import RESOURCE, logs_json
+    from otlp_payloads import RESOURCE, logs_json
 
     from forgd_verdict.otel.payload import decode
 

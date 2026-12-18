@@ -245,7 +245,7 @@ MV, TV = MAX_VALUE_CHARS, TAIL_VALUE_CHARS
 
 
 def _otel_record(prompt: str):
-    from test_otel_payload import RESOURCE, logs_json
+    from otlp_payloads import RESOURCE, logs_json
 
     body = logs_json([{"attributes": {"event.name": "claude_code.user_prompt",
                                       "prompt": prompt, "session.id": "s"},
@@ -254,7 +254,7 @@ def _otel_record(prompt: str):
 
 
 def _otel_record_pb(prompt: str):
-    from test_otel_payload import RESOURCE, logs_protobuf
+    from otlp_payloads import RESOURCE, logs_protobuf
 
     body = logs_protobuf([{"attributes": {"event.name": "claude_code.user_prompt",
                                           "prompt": prompt, "session.id": "s"},
@@ -305,9 +305,9 @@ def test_otel_forwards_only_the_head():
 
 
 async def test_the_collector_records_and_counts_an_unscanned_middle(tmp_path, monkeypatch):
+    from otlp_payloads import RESOURCE, logs_json
     from test_otel_collector import auth, stored
     from test_otel_collector import make_policy as otel_policy
-    from test_otel_payload import RESOURCE, logs_json
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.store.local import LocalFileStore
@@ -652,7 +652,7 @@ def _json_deep(levels: int) -> dict:
 
 
 def _pb_deep(levels: int) -> bytes:
-    from test_otel_payload import _any_string, _len_field
+    from otlp_payloads import _any_string, _len_field
 
     node = _any_string(f"deploy with {KEY}")
     for _ in range(levels - 1):
@@ -701,9 +701,9 @@ def test_a_value_cut_at_max_depth_is_scanned_as_truncated(detectors, encoding):
 
 
 async def test_the_collector_records_content_past_max_depth_as_unscanned(tmp_path, monkeypatch):
+    from otlp_payloads import RESOURCE, _json_attrs
     from test_otel_collector import auth, stored
     from test_otel_collector import make_policy as otel_policy
-    from test_otel_payload import RESOURCE, _json_attrs
 
     from forgd_verdict.otel.app import Collector
     from forgd_verdict.otel.payload import MAX_DEPTH

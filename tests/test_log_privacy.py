@@ -81,7 +81,7 @@ def _otel_auth(ctype="application/json"):
 
 
 def _claiming(org: str) -> bytes:
-    from test_otel_payload import logs_json
+    from otlp_payloads import logs_json
 
     return logs_json([{"attributes": {"event.name": "claude_code.user_prompt",
                                       "prompt": "hello there"}, "body": ""}],

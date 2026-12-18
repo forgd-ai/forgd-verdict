@@ -25,7 +25,7 @@ def test_a_sender_attribute_named_body_does_not_displace_the_log_body():
 
 
 def test_the_protobuf_decoder_keeps_the_body_over_a_sender_attribute():
-    from test_otel_payload import logs_protobuf
+    from otlp_payloads import logs_protobuf
 
     blob = logs_protobuf([{"attributes": {"_body": "clean decoy", "event.name": "user_prompt"},
                            "body": f"see {FAKE_GITHUB_TOKEN}"}], {})
