@@ -14,7 +14,13 @@ import logging
 from types import SimpleNamespace
 
 import yaml
-from test_intake_fleet import ORG_DEV, ORG_PROD, SALT, _policy, org_env  # noqa: F401
+from intake_fixtures import (
+    ORG_DEV,
+    ORG_PROD,
+    SALT,
+    _policy,
+    org_env,  # noqa: F401
+)
 
 from forgd_verdict.intake.verify import FleetTokens
 from forgd_verdict.models import pseudonym

@@ -7,7 +7,7 @@ import json
 
 import pytest
 from conftest import ASGIClient
-from test_intake_fleet import (
+from intake_fixtures import (  # noqa: F401
     ALICE_TOKEN,
     FLEET_TOKEN,
     _app,
@@ -16,7 +16,7 @@ from test_intake_fleet import (
     _ndjson,
     _policy,
     _rec,
-    org_env,  # noqa: F401
+    org_env,
 )
 
 SCAN = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello",

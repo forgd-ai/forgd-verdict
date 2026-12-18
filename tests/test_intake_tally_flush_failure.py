@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 
 import pytest
-from test_intake_fleet import org_env  # noqa: F401
+from intake_fixtures import org_env  # noqa: F401
 from test_intake_tally import _all, _app, _prompt, _scan
 
 from forgd_verdict.store.tally import weight

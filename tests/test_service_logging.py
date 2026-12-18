@@ -18,7 +18,10 @@ import sys
 import pytest
 import yaml
 from conftest import CONNECTOR_JWKS_URL
-from test_intake_fleet import _policy, org_env  # noqa: F401
+from intake_fixtures import (
+    _policy,
+    org_env,  # noqa: F401
+)
 
 FIELDS = {"remediation": "set something", "path": "/some/where"}
 

@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import pytest
 from conftest import ASGIClient
-from test_intake_fleet import (
+from intake_fixtures import (  # noqa: F401
     FLEET_TOKEN,
     SALT,
     _headers,
     _ndjson,
     _policy,
     _stored,
-    org_env,  # noqa: F401
+    org_env,
 )
 
 from forgd_verdict.connector.tools import ScopedStore
