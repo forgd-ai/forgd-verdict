@@ -14,10 +14,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 import test_cluster_eks as eks
 import test_cluster_gke as gke
 import yaml
@@ -66,28 +66,22 @@ def _aks_credentials() -> dict[str, str]:
             if k == "resource" and labels[0] == "azurerm_federated_identity_credential"}
 
 
-def _aks_evaluate(tmp_path: Path, **variables) -> dict[str, dict[str, str]]:
-    """name -> the parent identity and subject of every federated credential
-    that would be created, from main.tf's own attribute expressions."""
+EVALS = terraform_render.Evaluations("cluster-connector")
+
+
+def _aks_evaluate(**variables) -> str:
+    """The key in EVALS whose "credentials" output is name -> the parent
+    identity and subject of every federated credential that would be
+    created, from main.tf's own attribute expressions."""
     parts = []
     for name, body in _aks_credentials().items():
         entry = (f"{{ {name} = {{ parent = {_attr(body, 'user_assigned_identity_id')}, "
                  f"subject = {_attr(body, 'subject')} }} }}")
         count = _attr(body, "count")
         parts.append(entry if count is None else f"({count}) == 1 ? {entry} : {{}}")
-    shutil.copy(AKS / "variables.tf", tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        f'output "credentials" {{\n  value = merge({", ".join(parts)})\n}}\n', encoding="utf-8")
-    (tmp_path / "terraform.tfvars.json").write_text(
-        json.dumps({**AKS_REQUIRED, **variables}), encoding="utf-8")
-    for cmd in (["init", "-input=false", "-no-color"],
-                ["apply", "-auto-approve", "-input=false", "-no-color"]):
-        out = subprocess.run([terraform, f"-chdir={tmp_path}", *cmd],
-                             capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return json.loads(out.stdout)["credentials"]["value"]
+    return EVALS.add({"variables.tf": (AKS / "variables.tf").read_text(encoding="utf-8"),
+                      "main.tf": f'output "credentials" {{\n  value = merge({", ".join(parts)})\n}}\n'},
+                     **{**AKS_REQUIRED, **variables})
 
 
 def _aks_before(namespace: str = "forgd") -> dict[str, dict[str, str]]:
@@ -100,14 +94,18 @@ def _aks_before(namespace: str = "forgd") -> dict[str, dict[str, str]]:
     }
 
 
-@requires_terraform
-def test_aks_default_federates_what_it_did_before(tmp_path):
-    assert _aks_evaluate(tmp_path) == _aks_before()
+AKS_DEFAULT = _aks_evaluate()
+AKS_CONNECTOR = _aks_evaluate(**ON)
 
 
 @requires_terraform
-def test_aks_enabled_adds_only_the_connector_on_the_reader_identity(tmp_path):
-    got = _aks_evaluate(tmp_path, **ON)
+def test_aks_default_federates_what_it_did_before():
+    assert EVALS[AKS_DEFAULT]["credentials"] == _aks_before()
+
+
+@requires_terraform
+def test_aks_enabled_adds_only_the_connector_on_the_reader_identity():
+    got = EVALS[AKS_CONNECTOR]["credentials"]
     assert got == {**_aks_before("forgd-x"), "connector": {
         "parent": AKS_REQUIRED["reader_identity_id"],
         "subject": "system:serviceaccount:forgd-x:fv-connector"}}
@@ -136,14 +134,18 @@ def _gke_before(namespace: str = "forgd") -> dict[str, dict[str, str]]:
     return out
 
 
-@requires_terraform
-def test_gke_default_binds_what_it_did_before(tmp_path):
-    assert gke._bindings(tmp_path) == _gke_before()
+GKE_DEFAULT = gke._bindings()
+GKE_CONNECTOR = gke._bindings(**ON)
 
 
 @requires_terraform
-def test_gke_enabled_adds_only_the_connector_on_the_reader_account(tmp_path):
-    got = gke._bindings(tmp_path, **ON)
+def test_gke_default_binds_what_it_did_before():
+    assert gke.EVALS[GKE_DEFAULT]["bindings"] == _gke_before()
+
+
+@requires_terraform
+def test_gke_enabled_adds_only_the_connector_on_the_reader_account():
+    got = gke.EVALS[GKE_CONNECTOR]["bindings"]
     reader = gke.REQUIRED["reader_email"]
     assert got == {**_gke_before("forgd-x"), "connector": {
         "service_account_id": f"projects/example-project/serviceAccounts/{reader}",
@@ -172,16 +174,22 @@ def _pod_trust(namespace: str, service_account) -> dict:
             "aws:RequestTag/kubernetes-service-account": service_account}}}]}
 
 
-def _eks_trust(tmp_path, **variables) -> dict[str, str]:
+def _eks_trust(**variables) -> str:
+    """The key in eks.EVALS of each role's pod identity trust policy."""
     exprs = {r: f'local.pod_identity_trust["{r}"]' for r in ("writer", "reader", "lb_controller")}
-    return eks._evaluate(tmp_path, exprs, **variables)
+    return eks._evaluate(exprs, **variables)
+
+
+EKS_TRUST_DEFAULT = _eks_trust()
+EKS_TRUST_OFF = _eks_trust(namespace="forgd-x")
+EKS_TRUST_ON = _eks_trust(**ON)
 
 
 @requires_terraform
-def test_eks_default_trust_is_byte_identical_to_before(tmp_path):
+def test_eks_default_trust_is_byte_identical_to_before():
     """The JSON string is what store-s3 puts on the role; any change to it,
     even a one-element list for a string, is a change to the plan."""
-    got = _eks_trust(tmp_path)
+    got = eks.EVALS[EKS_TRUST_DEFAULT]
     before = {
         "writer": _pod_trust("forgd", "forgd-verdict-writer"),
         "reader": _pod_trust("forgd", "forgd-verdict-reader"),
@@ -193,17 +201,17 @@ def test_eks_default_trust_is_byte_identical_to_before(tmp_path):
 
 
 @requires_terraform
-def test_eks_enabled_adds_the_connector_to_the_reader_trust_only(tmp_path):
-    (tmp_path / "off").mkdir()
-    (tmp_path / "on").mkdir()
-    off = {r: json.loads(v) for r, v in _eks_trust(tmp_path / "off", namespace="forgd-x").items()}
-    on = {r: json.loads(v) for r, v in _eks_trust(tmp_path / "on", **ON).items()}
+def test_eks_enabled_adds_the_connector_to_the_reader_trust_only():
+    off = {r: json.loads(v) for r, v in eks.EVALS[EKS_TRUST_OFF].items()}
+    on = {r: json.loads(v) for r, v in eks.EVALS[EKS_TRUST_ON].items()}
     assert on["writer"] == off["writer"]
     assert on["lb_controller"] == off["lb_controller"]
     assert on["reader"] == _pod_trust("forgd-x", ["forgd-verdict-reader", "fv-connector"])
 
 
-def _irsa_subjects(tmp_path, **variables) -> dict[str, list[str]]:
+def _irsa_subjects(**variables) -> str:
+    """The key in eks.EVALS whose "subjects" output is role -> the subjects
+    its IRSA trust admits."""
     data = {labels[1]: inner for k, labels, inner in
             _blocks((eks.MODULE / "main.tf").read_text(encoding="utf-8"))
             if k == "data" and labels[0] == "aws_iam_policy_document"}
@@ -214,13 +222,17 @@ def _irsa_subjects(tmp_path, **variables) -> dict[str, list[str]]:
     [statement] = _walk(data["irsa_trust"], "statement")
     sub = next(c for c in _walk(statement, "condition") if ":sub" in _attr(c, "variable"))
     values = _attr(sub, "values").replace("each.value", "v")
-    return eks._evaluate(tmp_path, {"subjects": f"{{ for k, v in {for_each} : k => {values} }}"},
-                         identity_mode="irsa", **variables)["subjects"]
+    return eks._evaluate({"subjects": f"{{ for k, v in {for_each} : k => {values} }}"},
+                         identity_mode="irsa", **variables)
+
+
+IRSA_DEFAULT = _irsa_subjects()
+IRSA_ON = _irsa_subjects(**ON)
 
 
 @requires_terraform
-def test_eks_irsa_default_subjects_are_as_before(tmp_path):
-    assert _irsa_subjects(tmp_path) == {
+def test_eks_irsa_default_subjects_are_as_before():
+    assert eks.EVALS[IRSA_DEFAULT]["subjects"] == {
         "writer": ["system:serviceaccount:forgd:forgd-verdict-writer"],
         "reader": ["system:serviceaccount:forgd:forgd-verdict-reader"],
         "lb_controller": ["system:serviceaccount:kube-system:aws-load-balancer-controller"],
@@ -228,8 +240,8 @@ def test_eks_irsa_default_subjects_are_as_before(tmp_path):
 
 
 @requires_terraform
-def test_eks_irsa_enabled_adds_the_connector_to_the_reader_only(tmp_path):
-    assert _irsa_subjects(tmp_path, **ON) == {
+def test_eks_irsa_enabled_adds_the_connector_to_the_reader_only():
+    assert eks.EVALS[IRSA_ON]["subjects"] == {
         "writer": ["system:serviceaccount:forgd-x:forgd-verdict-writer"],
         "reader": ["system:serviceaccount:forgd-x:forgd-verdict-reader",
                    "system:serviceaccount:forgd-x:fv-connector"],
@@ -253,16 +265,17 @@ def test_eks_association_is_gated_and_on_the_reader_role():
 SUBNETS = {"public_subnet_ids": ["subnet-a", "subnet-b"]}
 
 
+HINTS = {mode: (eks._evaluate(["helm_values_hint"], identity_mode=mode, namespace="forgd-x", **SUBNETS),
+                eks._evaluate(["helm_values_hint"], identity_mode=mode, **SUBNETS, **ON))
+         for mode in ["pod_identity", "irsa"]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("mode", ["pod_identity", "irsa"])
-def test_eks_hint_names_the_connector_only_when_enabled(tmp_path, mode):
-    (tmp_path / "off").mkdir()
-    (tmp_path / "on").mkdir()
-    off = yaml.safe_load(eks._evaluate(tmp_path / "off", ["helm_values_hint"],
-                                       identity_mode=mode, namespace="forgd-x",
-                                       **SUBNETS)["helm_values_hint"])
-    on = yaml.safe_load(eks._evaluate(tmp_path / "on", ["helm_values_hint"],
-                                      identity_mode=mode, **SUBNETS, **ON)["helm_values_hint"])
+@pytest.mark.parametrize("mode", list(HINTS))
+def test_eks_hint_names_the_connector_only_when_enabled(mode):
+    off_key, on_key = HINTS[mode]
+    off = yaml.safe_load(eks.EVALS[off_key]["helm_values_hint"])
+    on = yaml.safe_load(eks.EVALS[on_key]["helm_values_hint"])
     assert set(off["serviceAccounts"]) == {"writer", "reader"}
     assert "connector" not in off["ingress"]
     connector = on["serviceAccounts"].pop("connector")

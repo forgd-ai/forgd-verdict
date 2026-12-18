@@ -8,13 +8,12 @@ empty list.
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+import terraform_render
 import yaml
 from hcl_text import _attr, _blocks, _walk
 
@@ -83,11 +82,14 @@ REQUIRED = {"project_id": "example-project", "cluster_name": "c", "region": "eur
             "reader_email": "forgd-dashboard-reader@example-project.iam.gserviceaccount.com"}
 
 
-def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
-    """Each expression's value, computed by terraform with the module's
-    variables.tf and the locals the expressions read. No provider is
-    involved, so any reference to a resource or data source is left
-    undeclared and fails here."""
+EVALS = terraform_render.Evaluations("cluster-gke")
+
+
+def _evaluate(exprs: dict[str, str], **variables) -> str:
+    """The key in EVALS of each expression's value, computed by terraform
+    with the module's variables.tf and the locals the expressions read. No
+    provider is involved, so any reference to a resource or data source is
+    left undeclared and fails here."""
     all_locals = _locals()
     needed, pending = {}, list(exprs.values())
     while pending:
@@ -95,43 +97,35 @@ def _evaluate(tmp_path: Path, exprs: dict[str, str], **variables) -> dict:
             if name not in needed:
                 needed[name] = all_locals[name]
                 pending.append(all_locals[name])
-    shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "main.tf").write_text(
-        "locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
-        + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()),
-        encoding="utf-8",
-    )
-    out = _apply(tmp_path, **variables)
-    assert out.returncode == 0, out.stderr
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "output", "-json"],
-                         capture_output=True, text=True, timeout=60, check=True)
-    return {k: v["value"] for k, v in json.loads(out.stdout).items()}
+    main = ("locals {\n" + "".join(f"  {n} = {e}\n" for n, e in needed.items()) + "}\n"
+            + "".join(f'output "{n}" {{\n  value = {e}\n}}\n' for n, e in exprs.items()))
+    return EVALS.add({"variables.tf": _text(VARIABLES), "main.tf": main}, **{**REQUIRED, **variables})
 
 
-def _apply(tmp_path: Path, **variables) -> subprocess.CompletedProcess:
-    """`terraform apply` in `tmp_path` with the module's required variables
-    and `variables`. Copies variables.tf there if nothing has, so a call
-    with no outputs checks the variables' validations and nothing else."""
-    if not (tmp_path / "variables.tf").exists():
-        shutil.copy(VARIABLES, tmp_path / "variables.tf")
-    (tmp_path / "terraform.tfvars.json").write_text(json.dumps({**REQUIRED, **variables}), encoding="utf-8")
-    out = subprocess.run([terraform, f"-chdir={tmp_path}", "init", "-input=false", "-no-color"],
-                         capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    return subprocess.run([terraform, f"-chdir={tmp_path}", "apply", "-auto-approve", "-input=false", "-no-color"],
-                          capture_output=True, text=True, timeout=120)
+def _apply(**variables) -> str:
+    """The key in EVALS of the module's variables.tf alone, given the
+    required variables and `variables`: it checks the variables'
+    validations and nothing else."""
+    return EVALS.add({"variables.tf": _text(VARIABLES)}, **{**REQUIRED, **variables})
 
 
-def _bindings(tmp_path: Path, **variables) -> dict[str, dict[str, str]]:
-    """key -> the binding's evaluated service_account_id, role and member,
-    for every instance of the workloadIdentityUser resource."""
+def _refused(key: str) -> str:
+    errors = EVALS.refused(key)
+    assert errors is not None, "terraform accepted it"
+    return " ".join(errors.split())
+
+
+def _bindings(**variables) -> str:
+    """The key in EVALS whose "bindings" output is key -> the binding's
+    evaluated service_account_id, role and member, for every instance of
+    the workloadIdentityUser resource."""
     body = _binding()
     for_each = _attr(body, "for_each")
     attrs = {a: _attr(body, a).replace("each.value", "v").replace("each.key", "k")
              for a in ("service_account_id", "role", "member")}
     expr = ("{ for k, v in " + for_each + " : k => { "
             + ", ".join(f"{a} = {e}" for a, e in attrs.items()) + " } }")
-    return _evaluate(tmp_path, {"bindings": expr}, **variables)["bindings"]
+    return _evaluate({"bindings": expr}, **variables)
 
 
 # --- the shape of the module ---------------------------------------------
@@ -196,12 +190,13 @@ def test_nodes_have_no_public_addresses():
     assert _attr(configs[0], "enable_private_nodes") == "true"
 
 
+ZONES = {region: _apply(region=region) for region in ["europe-west2-a", "us-central1-f"]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("region", ["europe-west2-a", "us-central1-f"])
-def test_a_zone_is_refused_as_the_location(tmp_path, region):
-    out = _apply(tmp_path, region=region)
-    assert out.returncode != 0
-    assert "must be a region" in " ".join(out.stderr.split()), out.stderr
+@pytest.mark.parametrize("region", list(ZONES))
+def test_a_zone_is_refused_as_the_location(region):
+    assert "must be a region" in _refused(ZONES[region])
 
 
 # --- the API endpoint ----------------------------------------------------
@@ -247,21 +242,31 @@ def test_public_access_with_no_cidrs_is_refused_at_plan_time():
         lifecycles[0], "precondition")
 
 
+NETWORK_CIDRS = ["203.0.113.0/24", "198.51.100.7/32"]
+NETWORK_INTERNAL = ["10.20.0.0/24"]
+
+
+def _cidr_blocks() -> list[str]:
+    return [inner for k, labels, inner in _blocks(_authorized_networks()) if labels == ["cidr_blocks"]]
+
+
+NETWORKS = {public: _evaluate({"networks": _attr(_cidr_blocks()[0], "for_each")},
+                              endpoint_public_access=public, public_access_cidrs=NETWORK_CIDRS,
+                              private_access_cidrs=NETWORK_INTERNAL)
+            for public in [True, False]}
+
+
 @requires_terraform
-@pytest.mark.parametrize("public", [True, False])
-def test_the_listed_cidrs_are_the_only_authorized_networks(tmp_path, public):
-    blocks = [inner for k, labels, inner in _blocks(_authorized_networks()) if labels == ["cidr_blocks"]]
+@pytest.mark.parametrize("public", list(NETWORKS))
+def test_the_listed_cidrs_are_the_only_authorized_networks(public):
+    blocks = _cidr_blocks()
     assert len(blocks) == 1, blocks
     [content] = _walk(blocks[0], "content")
     assert _attr(content, "cidr_block") == "cidr_blocks.value"
     assert [k for k, _, _ in _blocks(_authorized_networks())] == ["dynamic"]
 
-    cidrs = ["203.0.113.0/24", "198.51.100.7/32"]
-    internal = ["10.20.0.0/24"]
-    got = _evaluate(tmp_path, {"networks": _attr(blocks[0], "for_each")},
-                    endpoint_public_access=public, public_access_cidrs=cidrs,
-                    private_access_cidrs=internal)["networks"]
-    assert sorted(got) == (sorted(cidrs + internal) if public else internal), got
+    got = EVALS[NETWORKS[public]]["networks"]
+    assert sorted(got) == (sorted(NETWORK_CIDRS + NETWORK_INTERNAL) if public else NETWORK_INTERNAL), got
 
 
 def test_private_endpoint_global_access_is_off_by_default():
@@ -271,10 +276,12 @@ def test_private_endpoint_global_access_is_off_by_default():
     assert _attr(glob, "enabled") == "var.private_endpoint_global_access"
 
 
+PRIVATE_NOT_CIDR = _apply(private_access_cidrs=["bastion"])
+
+
 @requires_terraform
-def test_a_private_access_entry_must_be_a_cidr(tmp_path):
-    out = _apply(tmp_path, private_access_cidrs=["bastion"])
-    assert out.returncode != 0 and "Invalid value for variable" in out.stderr, out.stderr
+def test_a_private_access_entry_must_be_a_cidr():
+    assert "Invalid value for variable" in _refused(PRIVATE_NOT_CIDR)
 
 
 def test_a_customer_key_in_another_region_is_refused_at_plan_time():
@@ -283,11 +290,24 @@ def test_a_customer_key_in_another_region_is_refused_at_plan_time():
             ' == var.region') in _conditions(lifecycle, "precondition")
 
 
+PUBLIC_NOT_CIDR = _apply(public_access_cidrs=["203.0.113.0/24", "office"])
+
+
 @requires_terraform
-def test_a_public_access_entry_must_be_a_cidr(tmp_path):
-    out = _apply(tmp_path, public_access_cidrs=["203.0.113.0/24", "office"])
-    assert out.returncode != 0
-    assert "must be a CIDR block" in " ".join(out.stderr.split()), out.stderr
+def test_a_public_access_entry_must_be_a_cidr():
+    assert "must be a CIDR block" in _refused(PUBLIC_NOT_CIDR)
+
+
+def _kubeconfig_command(public: bool, dns: bool) -> str:
+    [value] = [_attr(inner, "value") for k, labels, inner in _blocks(_text(OUTPUTS))
+               if k == "output" and labels == ["kubeconfig_command"]]
+    value = (value.replace("google_container_cluster.this.name", '"c"')
+                  .replace("google_container_cluster.this.location", '"europe-west2"'))
+    return _evaluate({"command": value}, endpoint_public_access=public,
+                     dns_endpoint_allow_external_traffic=dns, public_access_cidrs=["203.0.113.0/24"])
+
+
+KUBECONFIG = {(public, dns): _kubeconfig_command(public, dns) for public in (False, True) for dns in (False, True)}
 
 
 @requires_terraform
@@ -295,17 +315,11 @@ def test_a_public_access_entry_must_be_a_cidr(tmp_path):
     (False, False, " --internal-ip"), (True, False, ""),
     (False, True, " --dns-endpoint"), (True, True, " --dns-endpoint"),
 ])
-def test_the_kubeconfig_command_reaches_the_endpoint_that_is_open(tmp_path, public, dns, suffix):
+def test_the_kubeconfig_command_reaches_the_endpoint_that_is_open(public, dns, suffix):
     """With the public endpoint off, a kubeconfig naming it cannot connect.
     With the DNS endpoint open to external traffic, that is the one a hosted
     runner can reach."""
-    [value] = [_attr(inner, "value") for k, labels, inner in _blocks(_text(OUTPUTS))
-               if k == "output" and labels == ["kubeconfig_command"]]
-    value = (value.replace("google_container_cluster.this.name", '"c"')
-                  .replace("google_container_cluster.this.location", '"europe-west2"'))
-    got = _evaluate(tmp_path, {"command": value}, endpoint_public_access=public,
-                    dns_endpoint_allow_external_traffic=dns,
-                    public_access_cidrs=["203.0.113.0/24"])["command"]
+    got = EVALS[KUBECONFIG[(public, dns)]]["command"]
     assert got == ("gcloud container clusters get-credentials c --region europe-west2"
                    " --project example-project" + suffix), got
 
@@ -339,15 +353,18 @@ def test_secrets_are_encrypted_with_the_customer_key_when_one_is_given():
 
 # --- workload identity ---------------------------------------------------
 
+ONE_ACCOUNT_EACH = _bindings(project_id="p-cluster", namespace="forgd-x",
+                             writer_service_account="w-sa", reader_service_account="r-sa",
+                             writer_email="w-acct@p-store.iam.gserviceaccount.com",
+                             reader_email="r-acct@p-store.iam.gserviceaccount.com")
+
+
 @requires_terraform
-def test_each_binding_lets_exactly_one_service_account_act_as_one_store_account(tmp_path):
+def test_each_binding_lets_exactly_one_service_account_act_as_one_store_account():
     """A workloadIdentityUser binding is a pod's Google identity. One naming
     a wildcard, a second service account, or an account store-gcs did not
     make gives the chart's pods a permission the store module did not scope."""
-    got = _bindings(tmp_path, project_id="p-cluster", namespace="forgd-x",
-                    writer_service_account="w-sa", reader_service_account="r-sa",
-                    writer_email="w-acct@p-store.iam.gserviceaccount.com",
-                    reader_email="r-acct@p-store.iam.gserviceaccount.com")
+    got = EVALS[ONE_ACCOUNT_EACH]["bindings"]
     assert got == {
         "writer": {
             "service_account_id": "projects/p-store/serviceAccounts/w-acct@p-store.iam.gserviceaccount.com",
@@ -366,11 +383,14 @@ def test_each_binding_lets_exactly_one_service_account_act_as_one_store_account(
         assert b["service_account_id"].count("/serviceAccounts/") == 1, key
 
 
+DEFAULT_BINDINGS = _bindings()
+
+
 @requires_terraform
-def test_the_dashboard_service_account_is_bound_only_to_the_reader_account(tmp_path):
+def test_the_dashboard_service_account_is_bound_only_to_the_reader_account():
     """The dashboard is the one service a human signs into. Bound to the
     writer account it could rewrite the findings it displays."""
-    got = _bindings(tmp_path)
+    got = EVALS[DEFAULT_BINDINGS]["bindings"]
     reader_member = "serviceAccount:example-project.svc.id.goog[forgd/forgd-verdict-reader]"
     holding = [b["service_account_id"] for b in got.values() if b["member"] == reader_member]
     assert holding == [f"projects/example-project/serviceAccounts/{REQUIRED['reader_email']}"], got
@@ -378,13 +398,16 @@ def test_the_dashboard_service_account_is_bound_only_to_the_reader_account(tmp_p
     assert writer_bound == ["serviceAccount:example-project.svc.id.goog[forgd/forgd-verdict-writer]"], got
 
 
+OTHER_PROJECTS = _bindings(project_id="p-cluster",
+                           writer_email="forgd-verdict-writer@p-store-a.iam.gserviceaccount.com",
+                           reader_email="forgd-dashboard-reader@p-store-b.iam.gserviceaccount.com")
+
+
 @requires_terraform
-def test_a_store_account_in_another_project_is_named_under_that_project(tmp_path):
+def test_a_store_account_in_another_project_is_named_under_that_project():
     """store-gcs may live in another project than the cluster. The member
     stays in the cluster's pool; the account is addressed in its own."""
-    got = _bindings(tmp_path, project_id="p-cluster",
-                    writer_email="forgd-verdict-writer@p-store-a.iam.gserviceaccount.com",
-                    reader_email="forgd-dashboard-reader@p-store-b.iam.gserviceaccount.com")
+    got = EVALS[OTHER_PROJECTS]["bindings"]
     assert {k: (b["service_account_id"], b["member"]) for k, b in got.items()} == {
         "writer": ("projects/p-store-a/serviceAccounts/forgd-verdict-writer@p-store-a.iam.gserviceaccount.com",
                    "serviceAccount:p-cluster.svc.id.goog[forgd/forgd-verdict-writer]"),
@@ -416,17 +439,19 @@ def test_the_default_service_accounts_are_the_ones_the_gke_example_names():
     assert _attr(variables["reader_service_account"], "default") == f'"{sas["reader"]["name"]}"'
 
 
-@requires_terraform
-@pytest.mark.parametrize("field,value", [
+MEMBER_CHANGES = [
     ("writer_email", "serviceAccount:w@p.iam.gserviceaccount.com"),
     ("writer_email", "forgd-verdict-writer@developer.gserviceaccount.com"),
     ("reader_email", "forgd-dashboard-reader@p1.iam.gserviceaccount.com"),
     ("reader_email", "allUsers"),
     ("reader_service_account", "r-sa]"),
     ("namespace", "forgd/other"),
-])
-def test_a_value_that_would_change_the_member_is_refused(tmp_path, field, value):
+]
+MEMBER_CHANGED = {(field, value): _apply(**{field: value}) for field, value in MEMBER_CHANGES}
+
+
+@requires_terraform
+@pytest.mark.parametrize("field,value", MEMBER_CHANGES)
+def test_a_value_that_would_change_the_member_is_refused(field, value):
     """Each of these is interpolated into a member or a resource name."""
-    out = _apply(tmp_path, **{field: value})
-    assert out.returncode != 0, field
-    assert f"{field} must be" in " ".join(out.stderr.split()), out.stderr
+    assert f"{field} must be" in _refused(MEMBER_CHANGED[(field, value)]), field
