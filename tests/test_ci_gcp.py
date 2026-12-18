@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_app_ecs import _attr, _blocks, _close
+from hcl_text import _attr, _blocks, _close
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "ci-gcp"

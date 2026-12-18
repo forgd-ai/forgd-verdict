@@ -15,8 +15,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from hcl_text import _blocks, _bracket, _close, _top_level, _walk
 from terraform_render import Renders
-from test_app_ecs import SECRET_NAMES, SECRET_PREFIXES, _blocks, _bracket, _close, _top_level, _walk
+from test_app_ecs import SECRET_NAMES, SECRET_PREFIXES
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "app-cloudrun"

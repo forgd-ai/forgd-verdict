@@ -21,7 +21,7 @@ import pytest
 import test_cluster_eks as eks
 import test_cluster_gke as gke
 import yaml
-from test_app_ecs import _attr, _blocks, _walk
+from hcl_text import _attr, _blocks, _walk
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = ROOT / "deploy" / "terraform" / "modules"

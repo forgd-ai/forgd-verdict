@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import pytest
+from hcl_text import _close
 
 ROOT = Path(__file__).resolve().parent.parent
 TERRAFORM = ROOT / "deploy" / "terraform"
@@ -87,28 +88,6 @@ def test_the_dashboard_and_ingest_have_no_liveness_probe():
 
 STORE_S3 = TERRAFORM / "modules" / "store-s3" / "main.tf"
 _DELETES = ("s3:DeleteObject", "s3:DeleteObjectVersion")
-
-
-def _close(text: str, i: int, open_: str, close: str) -> int:
-    """Index just past the bracket matching text[i], skipping quoted strings
-    (which hold `${...}`) and comments."""
-    depth, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c == '"':
-            i += 1
-            while text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-        elif c == "#" or text.startswith("//", i):
-            i = text.index("\n", i)
-        elif c == open_:
-            depth += 1
-        elif c == close:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    raise AssertionError(f"unbalanced {open_} in {STORE_S3}")
 
 
 def _blocks(body: str) -> list[tuple[str, list[str], str]]:

@@ -19,9 +19,9 @@ import pytest
 import terraform_render
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from hcl_text import _attr, _blocks, _walk
 from test_app_aca import MODULE, REQUIRED, _flat, _top, requires_terraform, terraform
 from test_app_aca import ON as CONNECTOR_ON
-from test_app_ecs import _attr, _blocks, _walk
 
 from forgd_verdict.overrides_signing import encode
 

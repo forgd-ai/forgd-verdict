@@ -21,8 +21,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from hcl_text import _attr, _blocks, _walk
 from terraform_render import off_versus_baseline
-from test_app_ecs import _attr, _blocks, _walk
 from test_store_conformance import _install_fake_gcs, den, rec
 
 from forgd_verdict.store import open_store

@@ -24,8 +24,8 @@ from pathlib import Path
 
 import pytest
 import terraform_render
+from hcl_text import _blocks
 from terraform_render import off_versus_baseline
-from test_app_ecs import _blocks
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "deploy" / "terraform" / "modules" / "store-azure"
