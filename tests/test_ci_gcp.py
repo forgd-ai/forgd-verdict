@@ -393,13 +393,11 @@ CLAUSE = re.compile(r'(assertion\.[a-z_]+) == ("(?:[^"\\]|\\.)*")')
 
 
 def _without_the_environment_validation() -> Path:
-    """A copy of the module with the environment's validation removed, its
-    providers those the module installed."""
+    """A copy of the module with the environment's validation removed."""
     module = Path(tempfile.mkdtemp(prefix="ci-gcp-")) / "ci-gcp"
     module.mkdir()
     for f in MODULE.glob("*.tf"):
         shutil.copy(f, module / f.name)
-    (module / ".terraform").symlink_to(MODULE / ".terraform")
     text = (module / "variables.tf").read_text(encoding="utf-8")
     bypassed = re.sub(r'(variable "github_environment" \{.*?)\n  validation \{.*?\n  \}',
                       r"\1", text, count=1, flags=re.S)
@@ -409,7 +407,8 @@ def _without_the_environment_validation() -> Path:
 
 
 UNVALIDATED = terraform_render.Renders("ci-gcp-unvalidated", {**REQUIRED, "cloudrun": CLOUDRUN},
-                                       module_dir=_without_the_environment_validation(), **RENDER_CONFIG)
+                                       module_dir=_without_the_environment_validation(), plugins_from=MODULE,
+                                       **RENDER_CONFIG)
 QUOTED = {(environment, validated): (RENDERED if validated else UNVALIDATED).add(github_environment=environment)
           for environment, validated in [("acme-deploy", True), ('a"b', False), ("a\\", False),
                                          ('x" || true || "', False)]}
