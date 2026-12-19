@@ -18,7 +18,6 @@ from forgd_verdict.dashboard import auth as auth_mod
 from forgd_verdict.dashboard.auth import AuthError, GatedJWKS
 
 jwt = pytest.importorskip("jwt", reason="needs forgd-verdict[dashboard]")
-from cryptography.hazmat.primitives import serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 
 
@@ -33,9 +32,7 @@ def _doc(key, kid="real"):
 
 
 def _token(key, kid="real"):
-    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                            serialization.NoEncryption())
-    return jwt.encode({"sub": "u"}, pem, algorithm="RS256", headers={"kid": kid})
+    return jwt.encode({"sub": "u"}, key, algorithm="RS256", headers={"kid": kid})
 
 
 class Clock:

@@ -16,6 +16,7 @@ from conftest import FAKE_AWS_KEY, WHSEC, ASGIClient, frame, make_policy, sign
 
 from forgd_verdict.core import UNSCANNED, decide, scan
 from forgd_verdict.detectors.base import TIER_T2
+from forgd_verdict.detectors.t0_regex import T0RegexDetector
 from forgd_verdict.extract import MAX_UNIT_BYTES, TAIL_UNIT_BYTES, frame_units, hook_units
 from forgd_verdict.otel.extract import record_units, record_units_by_key
 from forgd_verdict.otel.payload import MAX_VALUE_CHARS, TAIL_VALUE_CHARS, decode
@@ -33,10 +34,11 @@ def pad(n: int) -> str:
 
 @pytest.fixture(scope="module")
 def detectors():
-    """T0 and T1 without gitleaks: the regex tier finds the key, and the
-    tests do not depend on a gitleaks binary or the budget."""
-    return [d for d in load_policy("policy.yaml").build_detectors()
-            if d.tier < TIER_T2 and d.name != "gitleaks"]
+    """The regex detector with only the rule that finds the key. Each unit
+    here is 4.5 MiB, and every other rule and detector adds to the time
+    each test takes without bearing on where the boundaries fall. The
+    server tests below run the full detector set."""
+    return [T0RegexDetector(enabled_rules={"aws-access-key"})]
 
 
 def _policy(on_tier_dropped: str):
