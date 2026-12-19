@@ -98,6 +98,19 @@ jobs:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
+      # tests/terraform_render.py renders each module with the providers in
+      # its .terraform/providers, and fails in CI when they are missing.
+      # Validation runs in its own job; this step only installs them.
+      - name: Install the Terraform providers
+        if: matrix.part == 'parallel'
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          for d in deploy/terraform/modules/*/ deploy/terraform/examples/*/; do
+            terraform -chdir="$d" init -backend=false -input=false >/dev/null
+          done
+
       - name: Install helm
         # tests/test_helm_chart.py renders the chart with the real binary.
         # Pinned and checksummed for the same reason gitleaks is: an
