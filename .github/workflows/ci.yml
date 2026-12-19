@@ -101,15 +101,58 @@ jobs:
       # tests/terraform_render.py renders each module with the providers in
       # its .terraform/providers, and fails in CI when they are missing.
       # Validation runs in its own job; this step only installs them.
+      # The cache holds the provider versions the last saved run resolved.
+      # Its key names those versions, which are only known after init, so
+      # the restore matches on the prefix and the save step below writes a
+      # new entry when init resolved a different set.
+      - name: Restore the Terraform providers
+        id: tf-restore
+        if: matrix.part == 'parallel'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/terraform-plugins
+          key: terraform-plugins-${{ runner.os }}-${{ runner.arch }}-${{ env.TERRAFORM_VERSION }}-
+          restore-keys: terraform-plugins-${{ runner.os }}-${{ runner.arch }}-${{ env.TERRAFORM_VERSION }}-
+
       - name: Install the Terraform providers
+        id: tf-install
         if: matrix.part == 'parallel'
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+          # The modules' lock files are not committed, and without a lock
+          # file Terraform ignores TF_PLUGIN_CACHE_DIR and downloads every
+          # provider again for each directory. The lock files written here
+          # are discarded with the runner.
+          TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE: "true"
+          KEY_PREFIX: terraform-plugins-${{ runner.os }}-${{ runner.arch }}-${{ env.TERRAFORM_VERSION }}-
         run: |
+          set -o pipefail
           mkdir -p "$TF_PLUGIN_CACHE_DIR"
           for d in deploy/terraform/modules/*/ deploy/terraform/examples/*/; do
             terraform -chdir="$d" init -backend=false -input=false >/dev/null
           done
+          # Every provider version some lock file now names, as
+          # registry.terraform.io/<namespace>/<type>/<version>.
+          awk '/^provider "/ { gsub(/"/, "", $2); p = $2 }
+               p && $1 == "version" { gsub(/"/, "", $3); print p "/" $3; p = "" }' \
+            deploy/terraform/modules/*/.terraform.lock.hcl \
+            deploy/terraform/examples/*/.terraform.lock.hcl | sort -u > /tmp/tf-providers.txt
+          cat /tmp/tf-providers.txt
+          # Versions no lock file names were resolved by an earlier run.
+          # Dropping them keeps the saved entry from growing with each release.
+          (cd "$TF_PLUGIN_CACHE_DIR" && find . -mindepth 4 -maxdepth 4 -type d | sed 's|^\./||' | sort) \
+            | comm -23 - /tmp/tf-providers.txt \
+            | while read -r stale; do echo "dropping $stale"; rm -rf "${TF_PLUGIN_CACHE_DIR:?}/$stale"; done
+          echo "key=${KEY_PREFIX}$(sha256sum /tmp/tf-providers.txt | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Save the Terraform providers
+        if: >-
+          matrix.part == 'parallel'
+          && steps.tf-install.outputs.key != steps.tf-restore.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/terraform-plugins
+          key: ${{ steps.tf-install.outputs.key }}
 
       - name: Install helm
         # tests/test_helm_chart.py renders the chart with the real binary.
@@ -246,8 +289,20 @@ jobs:
       # parse and type-check, and that is cheap; applying costs money and
       # changes real infrastructure, so it stays manual. What proves a real
       # deployment is scripts/verify_deployment.sh, not a green plan.
+      # The suite's parallel part saves this entry; see the steps there.
+      - name: Restore the Terraform providers
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/terraform-plugins
+          key: terraform-plugins-${{ runner.os }}-${{ runner.arch }}-${{ env.TERRAFORM_VERSION }}-
+          restore-keys: terraform-plugins-${{ runner.os }}-${{ runner.arch }}-${{ env.TERRAFORM_VERSION }}-
+
       - name: Validate Terraform
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+          TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE: "true"
         run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
           # Fails when terraform is missing. This step used to exit 0 with
           # a notice when the binary was absent, and once ubuntu-latest
           # stopped shipping terraform it validated nothing, for every
