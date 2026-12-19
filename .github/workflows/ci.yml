@@ -98,6 +98,19 @@ jobs:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
+      # tests/terraform_render.py renders each module with the providers in
+      # its .terraform/providers, and fails in CI when they are missing.
+      # Validation runs in its own job; this step only installs them.
+      - name: Install the Terraform providers
+        if: matrix.part == 'parallel'
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          for d in deploy/terraform/modules/*/ deploy/terraform/examples/*/; do
+            terraform -chdir="$d" init -backend=false -input=false >/dev/null
+          done
+
       - name: Install helm
         # tests/test_helm_chart.py renders the chart with the real binary.
         # Pinned and checksummed for the same reason gitleaks is: an
@@ -131,41 +144,34 @@ jobs:
         if: matrix.part == 'parallel'
         run: uv run python scripts/import_graph.py --check
 
-      # Validate, not apply. A module nobody applied this week still has to
-      # parse and type-check, and that is cheap; applying costs money and
-      # changes real infrastructure, so it stays manual. What proves a real
-      # deployment is scripts/verify_deployment.sh, not a green plan.
-      - name: Validate Terraform
-        if: matrix.part == 'parallel'
-        run: |
-          # Fails when terraform is missing. This step used to exit 0 with
-          # a notice when the binary was absent, and once ubuntu-latest
-          # stopped shipping terraform it validated nothing, for every
-          # stack. The step above installs it.
-          command -v terraform >/dev/null || {
-            echo "::error::terraform is not installed; the install step regressed"
-            exit 1; }
-          terraform version
-          terraform fmt -check -recursive deploy/terraform
-          # Every module AND every root stack, by glob. The loop once
-          # named a stack explicitly and so did not validate the next one
-          # added, which then went unchecked until its first plan.
-          for d in deploy/terraform/modules/*/ deploy/terraform/examples/*/; do
-            echo "== $d"
-            terraform -chdir="$d" init -backend=false -input=false >/dev/null
-            terraform -chdir="$d" validate
-          done
-
       - name: Test
         env:
           FORGD_FULL_DIFFERENTIAL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '' }}
           FORGD_GITLEAKSD_BIN: ${{ runner.temp }}/gitleaksd
           PART: ${{ matrix.part }}
         run: |
+          set -o pipefail
           if [ "$PART" = parallel ]; then
-            uv run pytest -q -n auto -m "not serial"
+            uv run pytest -q -n auto -m "not serial" -rs | tee /tmp/parallel.txt
           else
             uv run pytest -q -m serial --durations=25 --shard "${PART#serial }"
+          fi
+
+      # Every chart test skipif's on a missing helm, the T1 tests on a
+      # missing gitleaks, and the routing tests on a missing gitleaksd. If an
+      # install step regresses, the suite stays green having checked none
+      # of them: the chart invariants that keep the hash salt away from the
+      # dashboard and auth annotations away from /hook, the gitleaks tier,
+      # or the routing (the suite then runs at the CLI's speed). -rs lists
+      # each skip with its file.
+      - name: Assert the helm, gitleaks and gitleaksd tests were not skipped
+        if: matrix.part == 'parallel'
+        run: |
+          skipped=$(grep -E '^SKIPPED .*tests/(test_helm_chart|test_detectors|test_metadata_gitleaks|test_gitleaks_daemon_routing)\.py' /tmp/parallel.txt || true)
+          if [ -n "$skipped" ]; then
+            echo "$skipped"
+            echo "::error::helm, gitleaks or gitleaksd tests were skipped; an install step regressed"
+            exit 1
           fi
 
       - name: Lint the Helm chart
@@ -202,42 +208,6 @@ jobs:
           helm lint deploy/helm/forgd-verdict "${VALUES[@]}"
           helm template ci deploy/helm/forgd-verdict "${VALUES[@]}" >/dev/null
 
-      - name: Assert the chart tests were not skipped
-        if: matrix.part == 'parallel'
-        run: |
-          # Every chart test skipif's on a missing helm. If the install step
-          # above regresses, the invariants that keep the hash salt away
-          # from the dashboard and auth annotations away from /hook would
-          # stop being checked, and the suite would stay green.
-          uv run pytest tests/test_helm_chart.py -q | tee /tmp/helm.txt
-          if grep -qi "skipped" /tmp/helm.txt; then
-            echo "::error::chart tests were skipped; helm is missing"
-            exit 1
-          fi
-
-      - name: Assert the gitleaks tests were not skipped
-        if: matrix.part == 'parallel'
-        run: |
-          set -o pipefail
-          # The T1 tests skipif on a missing binary. If the install step
-          # regresses, the suite would go green having tested nothing.
-          uv run pytest tests/test_detectors.py -q -k gitleaks \
-            | tee /tmp/t1.txt
-          uv run pytest tests/test_metadata_gitleaks.py -q \
-            | tee -a /tmp/t1.txt
-          if grep -qi "skipped" /tmp/t1.txt; then
-            echo "::error::gitleaks tests were skipped; the binary is missing"
-            exit 1
-          fi
-          # The routing tests skip without the daemon, and the suite would
-          # then pass at the CLI's speed with the routing untested.
-          FORGD_GITLEAKSD_BIN="$RUNNER_TEMP/gitleaksd" \
-            uv run pytest tests/test_gitleaks_daemon_routing.py -q | tee /tmp/routing.txt
-          if grep -qi "skipped" /tmp/routing.txt; then
-            echo "::error::the gitleaksd routing tests were skipped"
-            exit 1
-          fi
-
       - name: CLI smoke test
         if: matrix.part == 'parallel'
         run: |
@@ -257,11 +227,51 @@ jobs:
             | uv run forgd-verdict hook --policy tests/data/ci-hook-policy.yaml)
           test -z "$out" || { echo "::error::hook emitted output on the allow path: $out"; exit 1; }
 
+  terraform:
+    name: validate terraform
+    if: github.event_name != 'schedule'
+    runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+        with:
+          # The version you APPLY with. 1.9 rejects things 1.5 accepted --
+          # `for_each = [1]` among them -- so validating on anything else is
+          # not the check that gates the merge.
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # Validate, not apply. A module nobody applied this week still has to
+      # parse and type-check, and that is cheap; applying costs money and
+      # changes real infrastructure, so it stays manual. What proves a real
+      # deployment is scripts/verify_deployment.sh, not a green plan.
+      - name: Validate Terraform
+        run: |
+          # Fails when terraform is missing. This step used to exit 0 with
+          # a notice when the binary was absent, and once ubuntu-latest
+          # stopped shipping terraform it validated nothing, for every
+          # stack. The setup-terraform step installs it.
+          command -v terraform >/dev/null || {
+            echo "::error::terraform is not installed; the install step regressed"
+            exit 1; }
+          terraform version
+          terraform fmt -check -recursive deploy/terraform
+          # Every module AND every root stack, by glob. The loop once
+          # named a stack explicitly and so did not validate the next one
+          # added, which then went unchecked until its first plan.
+          for d in deploy/terraform/modules/*/ deploy/terraform/examples/*/; do
+            echo "== $d"
+            terraform -chdir="$d" init -backend=false -input=false >/dev/null
+            terraform -chdir="$d" validate
+          done
+
   # The required checks name `test (py3.11)` and the rest, so each is a job
-  # that passes only when every part of the suite did.
+  # that passes only when every part of the suite and the Terraform
+  # validation did.
   test:
     name: test (py${{ matrix.python }})
-    needs: suite
+    needs: [suite, terraform]
     if: always() && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
@@ -271,9 +281,12 @@ jobs:
       - name: Every part of the suite passed
         env:
           RESULT: ${{ needs.suite.result }}
+          TERRAFORM: ${{ needs.terraform.result }}
         run: |
           test "$RESULT" = success || {
             echo "::error::a part of the suite did not pass: $RESULT"; exit 1; }
+          test "$TERRAFORM" = success || {
+            echo "::error::terraform validation did not pass: $TERRAFORM"; exit 1; }
 
   sidecar:
     name: gitleaks sidecar
