@@ -2,8 +2,11 @@
 store-azure sets the storage account's network access with the string
 attribute.
 
-The deprecated attributes come from `terraform providers schema -json` in
-each module, which reads the providers `terraform init` installed there.
+The deprecated attributes come from `terraform providers schema -json`,
+which reads the providers `terraform init` installed in a directory. The
+schema depends only on the provider version, so it is read once for each
+version some directory's lock file names, from the first directory that
+uses it.
 """
 
 from __future__ import annotations
@@ -28,11 +31,20 @@ BLOCK = re.compile(r'^\s*(\w+)((?:\s+"[^"]*")*)\s*\{\s*$')
 ATTRIBUTE = re.compile(r"^\s*(\w+)\s*=")
 BACKEND = re.compile(r'^\s*backend\s+"\w+"\s*\{[^}]*\}\s*$', re.M)
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+LOCKED = re.compile(r'^provider\s+"([^"]+)"\s*\{\s*\n\s*version\s*=\s*"([^"]+)"', re.M)
 
 
-def _deprecated(schema: dict) -> dict[str, set[str]]:
+def _locked(directory: Path) -> set[tuple[str, str]]:
+    """(provider source, version) for each provider the directory's lock
+    file selects."""
+    lock = directory / ".terraform.lock.hcl"
+    tr._require(lock.is_file(), f"{directory} has no lock file; run terraform init there")
+    return set(LOCKED.findall(lock.read_text(encoding="utf-8")))
+
+
+def _deprecated(provider: dict) -> dict[str, set[str]]:
     """Resource or data source type to its deprecated attribute paths, with
-    nested blocks joined by dots."""
+    nested blocks joined by dots, for one provider's schema."""
     found: dict[str, set[str]] = {}
 
     def walk(kind: str, block: dict, path: tuple[str, ...]) -> None:
@@ -42,10 +54,9 @@ def _deprecated(schema: dict) -> dict[str, set[str]]:
         for name, nested in block.get("block_types", {}).items():
             walk(kind, nested["block"], (*path, name))
 
-    for provider in schema.get("provider_schemas", {}).values():
-        for group in ("resource_schemas", "data_source_schemas"):
-            for kind, body in provider.get(group, {}).items():
-                walk(kind, body["block"], ())
+    for group in ("resource_schemas", "data_source_schemas"):
+        for kind, body in provider.get(group, {}).items():
+            walk(kind, body["block"], ())
     return found
 
 
@@ -111,9 +122,8 @@ def test_the_parser_follows_nested_and_dynamic_blocks():
     }
 
 
-@requires_terraform
-@pytest.mark.parametrize("directory", DIRS, ids=lambda p: f"{p.parent.name}/{p.name}")
-def test_no_deprecated_provider_attribute_is_set(directory: Path, tmp_path):
+def _schema(directory: Path, tmp_path: Path) -> dict:
+    """`terraform providers schema -json` in the directory."""
     providers = directory / ".terraform" / "providers"
     tr._require(providers.is_dir(), f"{directory} is not initialised; run terraform init there")
     cwd = directory
@@ -130,10 +140,28 @@ def test_no_deprecated_provider_attribute_is_set(directory: Path, tmp_path):
                        cwd=cwd, capture_output=True, text=True, timeout=300, check=True)
     run = subprocess.run([terraform, "providers", "schema", "-json"], cwd=cwd,
                          capture_output=True, text=True, timeout=300, check=True)
-    deprecated = _deprecated(json.loads(run.stdout))
-    used = set().union(*(_set_attributes(f.read_text(encoding="utf-8"))
-                         for f in sorted(directory.glob("*.tf"))))
-    assert sorted(f"{k}.{a}" for k, a in used if a in deprecated.get(k, ())) == []
+    return json.loads(run.stdout)
+
+
+@requires_terraform
+def test_no_deprecated_provider_attribute_is_set(tmp_path):
+    by_version: dict[tuple[str, str], dict[str, set[str]]] = {}
+    offences = []
+    for directory in DIRS:
+        locked = _locked(directory)
+        if not locked <= by_version.keys():
+            schema = _schema(directory, tmp_path / directory.name)
+            for source, version in locked:
+                by_version[source, version] = _deprecated(schema["provider_schemas"][source])
+        deprecated: dict[str, set[str]] = {}
+        for pair in locked:
+            for kind, paths in by_version[pair].items():
+                deprecated.setdefault(kind, set()).update(paths)
+        used = set().union(*(_set_attributes(f.read_text(encoding="utf-8"))
+                             for f in sorted(directory.glob("*.tf"))))
+        offences += [f"{directory.parent.name}/{directory.name}: {k}.{a}"
+                     for k, a in sorted(used) if a in deprecated.get(k, ())]
+    assert offences == []
 
 
 AZURE = {"resource_group_name": "rg", "location": "westeurope", "storage_account_name": "forgdfindings"}
