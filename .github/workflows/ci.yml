@@ -81,12 +81,24 @@ jobs:
       # The suite scans through gitleaksd (tests/gitleaks_daemon.py) except
       # in tests marked gitleaks_cli. The release CLI spends about 0.35 s
       # starting up on every scan, which was over half the parallel pass.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      # The binary is cached on its sources, so Go is installed and the
+      # daemon built only when they change. The gitleaksd job below always
+      # builds it.
+      - name: Restore gitleaksd
+        id: gitleaksd-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gitleaksd
+          key: gitleaksd-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('sidecar/gitleaksd/go.mod', 'sidecar/gitleaksd/go.sum', 'sidecar/gitleaksd/*.go') }}
+
+      - if: steps.gitleaksd-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: '1.26'
           cache-dependency-path: sidecar/gitleaksd/go.sum
 
       - name: Build gitleaksd
+        if: steps.gitleaksd-cache.outputs.cache-hit != 'true'
         working-directory: sidecar/gitleaksd
         run: go build -o "$RUNNER_TEMP/gitleaksd" .
 

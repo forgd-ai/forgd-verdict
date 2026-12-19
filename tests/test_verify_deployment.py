@@ -82,7 +82,11 @@ class _Stub:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        # shutdown() waits for serve_forever to next check its flag, which by
+        # default it does every 0.5 s.
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self.thread.start()
 
     def close(self) -> None:
@@ -110,9 +114,9 @@ def run(verdict="", collector="", dashboard="", *, command=None, **env):
 
     environ = {
         **os.environ,
-        "VERIFY_READY_TIMEOUT_S": "6",
+        "VERIFY_READY_TIMEOUT_S": "2",
         "VERIFY_REQUEST_TIMEOUT_S": "4",
-        "VERIFY_POLL_INTERVAL_S": "1",
+        "VERIFY_POLL_INTERVAL_S": "0.2",
         **{k: str(v) for k, v in env.items()},
     }
     return subprocess.run(
@@ -522,8 +526,8 @@ def test_iap_mode_polls_healthz_until_the_redirect_appears(stub):
     routes = dict(IAP_DASHBOARD)
     routes[("GET", "/healthz")] = (503, None, {})
     url = stub(routes)
-    threading.Timer(2.0, lambda: routes.__setitem__(("GET", "/healthz"), IAP_DASHBOARD[("GET", "/healthz")])).start()
-    r = run(dashboard=url, FORGD_DASHBOARD_IAP="1")
+    threading.Timer(0.5, lambda: routes.__setitem__(("GET", "/healthz"), IAP_DASHBOARD[("GET", "/healthz")])).start()
+    r = run(dashboard=url, FORGD_DASHBOARD_IAP="1", VERIFY_READY_TIMEOUT_S="30")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS [dashboard.iap-healthz]" in r.stdout
 
