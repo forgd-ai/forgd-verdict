@@ -18,6 +18,8 @@ from conftest import FAKE_AWS_KEY
 
 from forgd_verdict.hook import cli
 
+pytestmark = pytest.mark.gitleaks_cli
+
 AWS_PROMPT = {"hook_event_name": "UserPromptSubmit", "session_id": "s",
               "prompt": f"key {FAKE_AWS_KEY}"}
 

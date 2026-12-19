@@ -78,6 +78,18 @@ jobs:
           version: ${{ env.GITLEAKS_VERSION }}
           sha256: ${{ env.GITLEAKS_SHA256 }}
 
+      # The suite scans through gitleaksd (tests/gitleaks_daemon.py) except
+      # in tests marked gitleaks_cli. The release CLI spends about 0.35 s
+      # starting up on every scan, which was over half the parallel pass.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.26'
+          cache-dependency-path: sidecar/gitleaksd/go.sum
+
+      - name: Build gitleaksd
+        working-directory: sidecar/gitleaksd
+        run: go build -o "$RUNNER_TEMP/gitleaksd" .
+
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
         with:
           # The version you APPLY with. 1.9 rejects things 1.5 accepted --
@@ -147,6 +159,7 @@ jobs:
       - name: Test
         env:
           FORGD_FULL_DIFFERENTIAL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '' }}
+          FORGD_GITLEAKSD_BIN: ${{ runner.temp }}/gitleaksd
           PART: ${{ matrix.part }}
         run: |
           if [ "$PART" = parallel ]; then
@@ -214,6 +227,14 @@ jobs:
             | tee -a /tmp/t1.txt
           if grep -qi "skipped" /tmp/t1.txt; then
             echo "::error::gitleaks tests were skipped; the binary is missing"
+            exit 1
+          fi
+          # The routing tests skip without the daemon, and the suite would
+          # then pass at the CLI's speed with the routing untested.
+          FORGD_GITLEAKSD_BIN="$RUNNER_TEMP/gitleaksd" \
+            uv run pytest tests/test_gitleaks_daemon_routing.py -q | tee /tmp/routing.txt
+          if grep -qi "skipped" /tmp/routing.txt; then
+            echo "::error::the gitleaksd routing tests were skipped"
             exit 1
           fi
 

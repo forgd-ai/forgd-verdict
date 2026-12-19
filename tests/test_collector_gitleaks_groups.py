@@ -21,7 +21,7 @@ from forgd_verdict.otel.extract import records_units
 from forgd_verdict.otel.payload import OtelRecord
 
 # Runs real gitleaks: alone, after the parallel suite.
-pytestmark = pytest.mark.serial
+pytestmark = [pytest.mark.serial, pytest.mark.gitleaks_cli]
 
 BEGIN = "-----BEGIN RSA " + "PRIVATE KEY-----"
 END = "-----END RSA " + "PRIVATE KEY-----"

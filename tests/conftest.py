@@ -43,6 +43,18 @@ def _gitleaks_init_under_test(self, *args, **kwargs):
 
 GitleaksDetector.__init__ = _gitleaks_init_under_test
 
+import gitleaks_daemon  # noqa: E402
+
+gitleaks_daemon.install()
+
+
+@pytest.fixture(autouse=True)
+def _gitleaks_cli_marker(request):
+    """A test marked `gitleaks_cli` scans with the CLI; see gitleaks_daemon."""
+    gitleaks_daemon.cli_only = request.node.get_closest_marker("gitleaks_cli") is not None
+    yield
+    gitleaks_daemon.cli_only = False
+
 
 def pytest_addoption(parser):
     parser.addoption("--shard", default=None, metavar="I/N",
