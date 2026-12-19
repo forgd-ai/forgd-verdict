@@ -27,7 +27,7 @@ from forgd_verdict.sink.base import SinkConfig
 from forgd_verdict.sink.factory import emitted_ids
 
 # Multi-MiB inputs through real gitleaks: alone, after the parallel suite.
-pytestmark = [pytest.mark.serial,
+pytestmark = [pytest.mark.serial, pytest.mark.gitleaks_cli,
               pytest.mark.skipif(not shutil.which("gitleaks"), reason="needs gitleaks")]
 
 PAT = GITLEAKS_T1_ONLY["gitlab-pat"]

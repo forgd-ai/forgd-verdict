@@ -12,6 +12,8 @@ from forgd_verdict.detectors.gitleaks import GitleaksDetector, _span
 from forgd_verdict.models import ScanUnit
 from forgd_verdict.store.base import FindingRow
 
+pytestmark = pytest.mark.gitleaks_cli
+
 T = "shpat_" + "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 
 needs_gitleaks = pytest.mark.skipif(not shutil.which("gitleaks"),

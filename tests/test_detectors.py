@@ -329,6 +329,7 @@ GITLEAKS_AWS_KEY = "AKIAQYLPMN5HGZTHX4UQ"
 BINARY_TIMEOUT_S = 30.0
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_gitleaks_finds_a_secret_and_maps_it_to_the_right_unit():
     detector = GitleaksDetector(timeout_s=BINARY_TIMEOUT_S)
@@ -351,6 +352,7 @@ def test_gitleaks_finds_a_secret_and_maps_it_to_the_right_unit():
     assert by_locator["msg[1].content[0]"] == "gitleaks:aws-access-token"
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_gitleaks_writes_no_report_to_disk(tmp_path, monkeypatch):
     """The report holds the matched plaintext. It is read from stdout, so
@@ -370,6 +372,7 @@ def test_gitleaks_writes_no_report_to_disk(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_a_clean_gitleaks_run_reads_an_empty_report_from_stdout():
     assert GitleaksDetector(timeout_s=BINARY_TIMEOUT_S).scan(
@@ -421,6 +424,7 @@ def test_t0_also_matches_the_github_pat_fixture():
     assert hits(GITLEAKS_FIXTURES["github-pat"]) == {"regex:github-token"}
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 @pytest.mark.parametrize("rule", sorted(GITLEAKS_FIXTURES))
 def test_gitleaks_reports_each_rule_family_under_its_rule_id(rule):
@@ -428,6 +432,7 @@ def test_gitleaks_reports_each_rule_family_under_its_rule_id(rule):
     assert f"gitleaks:{rule}" in {f.detector for f in findings}
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_gitleaks_drops_a_value_containing_its_alphabet_stopword():
     """gitleaks' default config lists `abcdefghijklmnopqrstuvwxyz` as a
@@ -440,6 +445,7 @@ def test_gitleaks_drops_a_value_containing_its_alphabet_stopword():
 # -- config injection (the scanned context must not weaken the scan) ------
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_a_gitleaksignore_where_tmpdir_points_does_not_suppress_a_finding(tmp_path, monkeypatch):
     """gitleaks reads `.gitleaksignore` from its working directory, and a
@@ -464,6 +470,7 @@ regexes = ['''.*''']
 """
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_local_gitleaks_toml_cannot_disable_detection(tmp_path, monkeypatch):
     """A repo must not be able to switch off its own DLP scan.
@@ -484,6 +491,7 @@ def test_local_gitleaks_toml_cannot_disable_detection(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
+@pytest.mark.gitleaks_cli
 @pytest.mark.parametrize("var", ["GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML"])
 def test_config_env_vars_cannot_disable_detection(var, tmp_path, monkeypatch):
     """Both env vars outrank `<target>/.gitleaks.toml` in the precedence
@@ -498,6 +506,7 @@ def test_config_env_vars_cannot_disable_detection(var, tmp_path, monkeypatch):
     assert findings, f"${var} must not suppress detection"
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="gitleaks binary not installed")
 def test_gitleaks_allow_comment_cannot_disable_detection():
     """`gitleaks:allow` lets content opt itself out one line at a time."""
@@ -1181,6 +1190,7 @@ def _gl_scan(**kw):
     return result
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs gitleaks")
 def test_gitleaks_baseline_still_detects():
     r = _gl_scan()
@@ -1188,6 +1198,7 @@ def test_gitleaks_baseline_still_detects():
     assert r.detectors_run == ["gitleaks"]
 
 
+@pytest.mark.gitleaks_cli
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs gitleaks")
 def test_a_gitleaks_timeout_is_skipped_not_clean():
     """`timeout_ms` is 2000 in policy.yaml against a CLI whose fixed

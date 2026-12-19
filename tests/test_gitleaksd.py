@@ -35,10 +35,10 @@ GL_AWS_KEY = "AKIAQYLPMN5HGZTHX4UQ"
 
 DAEMON_BIN = os.environ.get("FORGD_GITLEAKSD_BIN")
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.gitleaks_cli, pytest.mark.skipif(
     not (DAEMON_BIN and Path(DAEMON_BIN).is_file()),
     reason="set FORGD_GITLEAKSD_BIN to a built sidecar/gitleaksd binary",
-)
+)]
 
 
 @pytest.fixture(scope="module")

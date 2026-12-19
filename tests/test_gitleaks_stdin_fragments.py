@@ -13,8 +13,9 @@ from forgd_verdict.detectors.gitleaks import GitleaksDetector
 from forgd_verdict.detectors.t0_regex import T0RegexDetector
 from forgd_verdict.models import ScanUnit
 
-pytestmark = pytest.mark.skipif(not shutil.which("gitleaks"),
-                                reason="gitleaks binary not installed")
+pytestmark = [pytest.mark.gitleaks_cli,
+              pytest.mark.skipif(not shutil.which("gitleaks"),
+                                 reason="gitleaks binary not installed")]
 
 T = "shpat_" + "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 

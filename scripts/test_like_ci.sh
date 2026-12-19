@@ -7,7 +7,9 @@
 #
 # It runs in the project environment (`uv run --extra dev`); CI installs into
 # a fresh one. It warns for each of helm, gitleaks and terraform missing from
-# PATH, whose tests then skip here. Each step's full output goes to a log
+# PATH, whose tests then skip here. With go on PATH it builds
+# sidecar/gitleaksd and sets FORGD_GITLEAKSD_BIN, as CI does, so the tests
+# scan through the daemon. Each step's full output goes to a log
 # file; the terminal gets one line per step and a failing step's last lines.
 #
 # Usage: scripts/test_like_ci.sh [--no-serial] [--logs DIR]
@@ -76,6 +78,15 @@ run_lint() {
     uv run --extra dev ruff check src tests loadtest.py deploy/assert_presidio.py &&
     uv run --extra dev python scripts/import_graph.py --check
 }
+
+if [[ -z "${FORGD_GITLEAKSD_BIN:-}" ]]; then
+  if command -v go >/dev/null 2>&1 &&
+    (cd sidecar/gitleaksd && go build -o "$logs/gitleaksd" .) >"$logs/gitleaksd.log" 2>&1; then
+    export FORGD_GITLEAKSD_BIN="$logs/gitleaksd"
+  else
+    echo "warning: gitleaksd not built (see $logs/gitleaksd.log); tests scan with the gitleaks CLI" >&2
+  fi
+fi
 
 step lint run_lint
 step parallel uv run --extra dev pytest -q -n auto -m "not serial"
