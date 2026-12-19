@@ -116,6 +116,7 @@
 "tests/test_gitleaks_window_verdict.py::test_a_truncated_group_hands_the_sink_unscanned_capped": 4.19,
 "tests/test_gitleaks_window_verdict.py::test_a_truncated_scan_allows_when_no_detector_blocks": 1.22,
 "tests/test_gitleaks_window_verdict.py::test_gitleaks_scans_the_newest_units_that_fit": 0.04,
+"tests/test_gitleaksd.py::test_the_guard_on_the_daemon_masks_secrets_past_max_bytes": 40.0,
 "tests/test_guard_past_max_bytes.py::test_collect_stores_no_secret_from_the_last_session": 22.77,
 "tests/test_guard_past_max_bytes.py::test_the_sink_path_masks_a_secret_in_the_last_group": 28.7,
 "tests/test_guard_past_max_bytes.py::test_the_store_path_replaces_a_secret_in_the_last_record": 19.62,

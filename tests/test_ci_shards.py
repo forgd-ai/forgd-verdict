@@ -85,7 +85,7 @@ def test_ci_gates_the_required_check_names_on_every_part():
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     gate = ci["jobs"]["test"]
     assert gate["name"] == "test (py${{ matrix.python }})"
-    assert gate["needs"] == "suite"
+    assert gate["needs"] == ["suite", "terraform"]
     assert gate["if"].startswith("always()")
     assert gate["strategy"]["matrix"]["python"] == ci["jobs"]["suite"]["strategy"]["matrix"]["python"]
 

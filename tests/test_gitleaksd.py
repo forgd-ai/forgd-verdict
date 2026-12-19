@@ -163,6 +163,7 @@ def test_the_daemon_drops_a_value_containing_the_alphabet_stopword(daemon):
     assert GitleaksDetector("block", "", daemon=daemon).scan(units) == []
 
 
+@pytest.mark.serial
 def test_the_guard_on_the_daemon_masks_secrets_past_max_bytes(daemon, monkeypatch):
     """One export whose identity values hand the guard more than
     `max_bytes` of candidate text in one call, with a gitleaks-only secret
