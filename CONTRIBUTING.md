@@ -91,14 +91,19 @@ it a broken default path ships unnoticed. It also validates the workflow
 files, checks the layering, lints the Helm chart, checks that the gitleaks
 sidecar and the subprocess agree, and builds both wheels.
 
-Each Python version's suite runs as five jobs: the parallel pass
-(`-m "not serial"` under xdist) and the serial pass in four shards
-(`-m serial --shard I/4`). A serial test is timing- or memory-bounded and
-runs alone on its runner. Shards are balanced by `tests/durations.json`;
-after adding or changing slow serial tests, regenerate it with
-`uv run pytest -q -m serial --record-durations tests/durations.json`. A test
-the file does not name still runs, in the shard a hash of its node id
-picks. The required checks `test (py3.11)` to `test (py3.13)` are gate
+Each Python version's suite runs as six jobs: the parallel pass
+(`-m "not serial"` under xdist) in two halves split by file
+(`--shard-by file --shard I/2`), and the serial pass in four shards split by
+test (`-m serial --shard I/4`). A serial test is timing- or memory-bounded
+and runs alone on its runner. The serial shards are balanced by
+`tests/durations.json`; after adding or changing slow serial tests,
+regenerate it with
+`uv run pytest -q -m serial --record-durations tests/durations.json`. The
+parallel halves are balanced by `tests/file-durations.json`; after adding
+or changing slow test files, regenerate it with
+`uv run pytest -q -n auto -m "not serial" --shard-by file --record-durations tests/file-durations.json`.
+A test or file the durations do not name still runs, in the shard a hash
+of its node id or path picks. The required checks `test (py3.11)` to `test (py3.13)` are gate
 jobs that pass only when every suite job, on every version, passed.
 
 **No repository secrets are required:** every test is offline, and

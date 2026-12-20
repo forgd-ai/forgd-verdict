@@ -59,8 +59,12 @@ def _gitleaks_cli_marker(request):
 def pytest_addoption(parser):
     parser.addoption("--shard", default=None, metavar="I/N",
                      help="run the I-th of N groups of the selected tests; see tests/shard.py")
+    parser.addoption("--shard-by", default="test", choices=("test", "file"),
+                     help="what --shard groups and --record-durations records: "
+                          "each test, or each file")
     parser.addoption("--record-durations", default=None, metavar="PATH",
-                     help="write each test's duration to PATH as JSON")
+                     help="write each test's (or with --shard-by file, each file's) "
+                          "duration to PATH as JSON")
 
 
 @pytest.hookimpl(trylast=True)
@@ -69,11 +73,13 @@ def pytest_collection_modifyitems(config, items):
     value = config.getoption("--shard")
     if not value:
         return
-    from shard import load_durations, parse_shard, plan, shard_of
+    from shard import durations_path, load_durations, parse_shard, plan, shard_of, unit_of
 
+    by = config.getoption("--shard-by")
     index, count = parse_shard(value)
-    groups = plan(load_durations(), count)
-    keep = [item for item in items if shard_of(item.nodeid, groups, count) == index]
+    groups = plan(load_durations(durations_path(by)), count)
+    keep = [item for item in items
+            if shard_of(unit_of(item.nodeid, by), groups, count) == index]
     if len(keep) < len(items):
         kept = set(map(id, keep))
         config.hook.pytest_deselected(items=[i for i in items if id(i) not in kept])
@@ -90,8 +96,11 @@ def pytest_runtest_logreport(report):
 def pytest_sessionfinish(session):
     path = session.config.getoption("--record-durations")
     if path and not hasattr(session.config, "workerinput"):
+        from shard import totals
+
+        recorded = totals(_DURATIONS, session.config.getoption("--shard-by"))
         Path(path).write_text(json.dumps(
-            {k: round(v, 2) for k, v in sorted(_DURATIONS.items())}, indent=0) + "\n",
+            {k: round(v, 2) for k, v in sorted(recorded.items())}, indent=0) + "\n",
             encoding="utf-8")
 
 
