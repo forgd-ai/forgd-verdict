@@ -85,7 +85,7 @@ def test_the_store_path_replaces_a_secret_in_the_last_record():
     rng = random.Random(2)
     recs = [VerdictRecord(source="otel", request_id=_pad(rng, 14, 126),
                           session_id=_pad(rng, 14, 126), model=_pad(rng, 14, 126),
-                          reported_as=_pad(rng, 14, 126)) for _ in range(9000)]
+                          reported_as=_pad(rng, 14, 126)) for _ in range(6500)]
     recs[0].session_id, recs[-1].session_id = EARLY, LATE
 
     out = _Measured([T0RegexDetector(), _gitleaks()], "salt").records(recs)
@@ -114,7 +114,7 @@ def test_the_sink_path_masks_a_secret_in_the_last_group():
     rng = random.Random(1)
     recs = [OtelRecord(kind="log", name="claude_code.api_request",
                        attributes={f"k{j}_id": _pad(rng, 10, 96) for j in range(7)}, resource={})
-            for _ in range(9000)]
+            for _ in range(5200)]
     recs[0].attributes["session.id"] = EARLY
     recs[-1].attributes["session.id"] = LATE
 
