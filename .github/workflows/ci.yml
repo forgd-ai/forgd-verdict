@@ -45,9 +45,10 @@ env:
 
 jobs:
   # The suite, per Python version, in parts on separate runners: the
-  # parallel pass, and the serial pass split into duration-balanced shards
-  # (tests/shard.py). A serial test needs its runner to itself, which a
-  # shard on its own runner still gives.
+  # parallel pass in two halves split by file, and the serial pass split by
+  # test, each balanced on recorded durations (tests/shard.py). A serial
+  # test needs its runner to itself, which a shard on its own runner still
+  # gives. The checks that run once per version run in `parallel 1/2`.
   suite:
     name: test (py${{ matrix.python }}, ${{ matrix.part }})
     if: github.event_name != 'schedule'
@@ -60,7 +61,7 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13"]
         # tests/test_ci_shards.py checks these name every shard of one count.
-        part: [parallel, serial 1/4, serial 2/4, serial 3/4, serial 4/4]
+        part: [parallel 1/2, parallel 2/2, serial 1/4, serial 2/4, serial 3/4, serial 4/4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -119,7 +120,7 @@ jobs:
       # new entry when init resolved a different set.
       - name: Restore the Terraform providers
         id: tf-restore
-        if: matrix.part == 'parallel'
+        if: startsWith(matrix.part, 'parallel')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/terraform-plugins
@@ -128,7 +129,7 @@ jobs:
 
       - name: Install the Terraform providers
         id: tf-install
-        if: matrix.part == 'parallel'
+        if: startsWith(matrix.part, 'parallel')
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
           # The modules' lock files are not committed, and without a lock
@@ -159,7 +160,7 @@ jobs:
 
       - name: Save the Terraform providers
         if: >-
-          matrix.part == 'parallel'
+          matrix.part == 'parallel 1/2'
           && steps.tf-install.outputs.key != steps.tf-restore.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -187,16 +188,16 @@ jobs:
       # deploy.yml therefore passed review and failed at startup with no
       # jobs, no log and the file path where its name should be.
       - name: Validate workflow files
-        if: matrix.part == 'parallel'
+        if: matrix.part == 'parallel 1/2'
         run: uv run python scripts/check_workflows.py
 
       - name: Lint
-        if: matrix.part == 'parallel'
+        if: matrix.part == 'parallel 1/2'
         run: uv run ruff check src tests loadtest.py deploy/assert_presidio.py
 
       # Upward dependencies only. Sideways coupling is reported, not failed on.
       - name: Check the layering
-        if: matrix.part == 'parallel'
+        if: matrix.part == 'parallel 1/2'
         run: uv run python scripts/import_graph.py --check
 
       - name: Test
@@ -206,8 +207,9 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           set -o pipefail
-          if [ "$PART" = parallel ]; then
-            uv run pytest -q -n auto -m "not serial" -rs | tee /tmp/parallel.txt
+          if [ "${PART%% *}" = parallel ]; then
+            uv run pytest -q -n auto -m "not serial" -rs --shard-by file --shard "${PART#parallel }" \
+              | tee /tmp/parallel.txt
           else
             uv run pytest -q -m serial --durations=25 --shard "${PART#serial }"
           fi
@@ -220,7 +222,7 @@ jobs:
       # or the routing (the suite then runs at the CLI's speed). -rs lists
       # each skip with its file.
       - name: Assert the helm, gitleaks and gitleaksd tests were not skipped
-        if: matrix.part == 'parallel'
+        if: startsWith(matrix.part, 'parallel')
         run: |
           skipped=$(grep -E '^SKIPPED .*tests/(test_helm_chart|test_detectors|test_metadata_gitleaks|test_gitleaks_daemon_routing)\.py' /tmp/parallel.txt || true)
           if [ -n "$skipped" ]; then
@@ -230,7 +232,7 @@ jobs:
           fi
 
       - name: Lint the Helm chart
-        if: matrix.part == 'parallel'
+        if: matrix.part == 'parallel 1/2'
         run: |
           # `helm template`, not just `helm lint`. LINT DOWNGRADES A FAILED
           # `required` TO A WARNING and still exits 0, so a lint-only step
@@ -264,7 +266,7 @@ jobs:
           helm template ci deploy/helm/forgd-verdict "${VALUES[@]}" >/dev/null
 
       - name: CLI smoke test
-        if: matrix.part == 'parallel'
+        if: matrix.part == 'parallel 1/2'
         run: |
           set -eux
           # Deny path exits 1 and must name the detector class, not the value.
@@ -301,7 +303,7 @@ jobs:
       # parse and type-check, and that is cheap; applying costs money and
       # changes real infrastructure, so it stays manual. What proves a real
       # deployment is scripts/verify_deployment.sh, not a green plan.
-      # The suite's parallel part saves this entry; see the steps there.
+      # The suite's `parallel 1/2` part saves this entry; see the steps there.
       - name: Restore the Terraform providers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
