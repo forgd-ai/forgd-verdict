@@ -61,7 +61,7 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13"]
         # tests/test_ci_shards.py checks these name every shard of one count.
-        part: [parallel 1/2, parallel 2/2, serial 1/4, serial 2/4, serial 3/4, serial 4/4]
+        part: [parallel 1/2, parallel 2/2, serial 1/5, serial 2/5, serial 3/5, serial 4/5, serial 5/5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 

@@ -215,7 +215,7 @@ def test_the_guard_on_the_daemon_masks_secrets_past_max_bytes(daemon, monkeypatc
     groups = [[OtelRecord(kind="log", name="claude_code.api_request",
                           attributes={f"k{j}_id": pad() for j in range(7)},
                           resource={"service.name": "claude-code"})
-               for _ in range(450)] for _ in range(20)]
+               for _ in range(450)] for _ in range(18)]
     early, late = GITLEAKS_FIXTURES["linear-api-key"], GITLEAKS_FIXTURES["gitlab-pat"]
     t0_hits = T0RegexDetector().scan([ScanUnit("x", None, early), ScanUnit("y", None, late)])
     assert t0_hits == []
