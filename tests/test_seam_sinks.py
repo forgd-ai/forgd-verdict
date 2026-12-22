@@ -155,31 +155,18 @@ def test_a_right_content_fragment_beside_a_whole_token_and_left_fragment_is_mask
 
 
 @pytest.mark.parametrize("cut", NO_FINDING_CUTS)
-@pytest.mark.xfail(strict=True, reason=(
-    "the left value is under MIN_SCAN_CHARS, so it is no scan unit and no seam "
-    "joins it to the right: it goes out raw"))
 def test_a_short_left_fragment_beside_a_right_fragment_and_whole_token_is_masked(cut):
     _assert_absent(T[:cut], _record(T[:cut], f"{T[cut:]} {T}"))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "the right value is the secret's whole 32-hex body, a _PLAIN_IDENTITY, and the "
-    "left is under MIN_SCAN_CHARS: neither value becomes a scan unit, so the body "
-    "goes out raw"))
 def test_an_identity_split_after_the_prefix_is_masked():
     _assert_absent(T[6:], _record(T[:6], T[6:]))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "the left value is under MIN_SCAN_CHARS, so it is no scan unit and no seam "
-    "joins it to the right, the secret's whole 32-hex body, which goes out raw"))
 def test_a_content_split_after_the_prefix_is_masked():
     _assert_absent(T[6:], _content(T[:6], T[6:]))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "the left value is under MIN_SCAN_CHARS, so it is no scan unit and no seam "
-    "joins it to the right: the right fragment goes out beside the masked whole token"))
 def test_a_right_content_fragment_beside_a_short_left_fragment_is_masked():
     _assert_absent(T[3:], _content(f"see {T[:3]}", f"{T[3:]} {T}"))
 

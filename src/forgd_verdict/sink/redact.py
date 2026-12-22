@@ -38,8 +38,8 @@ from .base import RedactedEvent, SinkConfig, SinkUnavailable, safe_endpoint
 #
 #   * attributes the SCANNER skips -- identity keys (`user.email`,
 #     `session.id`, ...), values under MIN_SCAN_CHARS, and anything not a
-#     string. They were never scanned, so nothing was detected in them and
-#     nothing is masked.
+#     string. They are not scanned alone, so nothing is masked in them
+#     unless a match across the seam into a neighbouring value lies in them.
 #   * `resource` attributes, copied through unchanged.
 #
 # The event NAME is not on that list; it is masked. A name is
@@ -538,13 +538,25 @@ def redact_groups(
     # wanted finding on. `records_units` scans each distinct (key, value)
     # of a group once, at its first record's locator.
     identity_found: set[tuple[int, str, str]] = set()
+    # (group, index, key) of each value too short to scan alone that a
+    # wanted finding on a seam lies in, with that finding's detector.
+    short_found: dict[tuple[int, int, str], str] = {}
     if plan.detectors:
         for g, group in enumerate(groups):
             for index, record in enumerate(group.records):
-                for key, unit in _identity_units(record, index):
+                for key, unit in _identity_units(record, index, seam_only=True):
                     if any(plan.wants(f.detector) for f in
                            _findings_at(group.findings_by_locator, unit.locator)):
                         identity_found.add((g, key, unit.text))
+                if (g, index) not in units_of:
+                    continue
+                for key, unit in record_units_by_key(record, index, seam_only=True):
+                    if not unit.seam_only:
+                        continue
+                    wanted = [f for f in _findings_at(group.findings_by_locator, unit.locator)
+                              if plan.wants(f.detector)]
+                    if wanted:
+                        short_found[(g, index, key)] = wanted[0].detector
     if ctx.guard is not None:
         identity = {}
         for g, index, record, keyed in kept():
@@ -587,7 +599,7 @@ def redact_groups(
                 continue
             out.append(_redact_record(ctx, config, group, g, index, record,
                                       units_of[(g, index)], scrubbed.get(g, {}),
-                                      identity_hits, identity_found,
+                                      identity_hits, identity_found, short_found,
                                       unverified=unverified, blind=blind, capped=capped, org=org,
                                       observed_at=observed_at))
     return out
@@ -597,7 +609,8 @@ def _redact_record(ctx: RedactionContext, config: SinkConfig, group: RedactGroup
                    g: int, index: int, record: OtelRecord,
                    units: list[tuple[str, ScanUnit]], scrubbed: Mapping[str, str],
                    identity_hits: set[tuple[int, int, str]],
-                   identity_found: set[tuple[int, str, str]], *,
+                   identity_found: set[tuple[int, str, str]],
+                   short_found: Mapping[tuple[int, int, str], str], *,
                    unverified: str | None, blind: str | None,
                    capped: bool, org: str, observed_at: str) -> RedactedEvent:
     name = record.name or record.kind
@@ -616,6 +629,11 @@ def _redact_record(ctx: RedactionContext, config: SinkConfig, group: RedactGroup
                 isinstance(value, str) and (g, key, value) in identity_found):
             attributes[key] = MASK_WHOLE.format(detector="metadata")
             redactions["metadata"] = redactions.get("metadata", 0) + 1
+            masked.add(key)
+        elif (g, index, key) in short_found:
+            detector = short_found[(g, index, key)]
+            attributes[key] = MASK_WHOLE.format(detector=detector)
+            redactions[detector] = redactions.get(detector, 0) + 1
             masked.add(key)
     if unverified:
         counter = unverified.split(":", 1)[0]

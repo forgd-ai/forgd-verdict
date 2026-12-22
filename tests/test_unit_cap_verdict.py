@@ -153,7 +153,7 @@ def test_the_collector_keeps_a_known_content_key_under_the_unit_cap():
     records = _capped_otel_records()
     units = records_units(records)
     assert units.capped
-    assert len(units) == MAX_SCAN_UNITS
+    assert len([u for u in units if not u.seam_only]) == MAX_SCAN_UNITS
     assert any(FAKE_AWS_KEY in u.text for u in units)
     policy = _shipped().for_profile("otel")
     (rec,), _ = collect(records, _detectors(policy), budget_ms=1000, policy=policy)
