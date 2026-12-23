@@ -712,9 +712,11 @@ that forwards to a sink without that variable starts a process for every
 masked value. See [DETECTORS.md § T1: `gitleaks`](DETECTORS.md#t1-gitleaks).
 
 **The guarantee is that a detected value is not forwarded.** It is not that
-the stream contains no secrets: identity keys, values under 8 characters,
-`resource` and the event name are never scanned, so nothing in them is
-masked.
+the stream contains no secrets. `resource` and the event name are never
+scanned, so nothing in them is masked. Values under 8 characters and plain
+identifiers (UUIDs, timestamps, trace and span ids) are not scanned alone:
+one is masked whole only when a match crosses into it from a neighbouring
+value.
 
 A sink whose `redact` list names something the running core cannot produce
 does not start. A tier the budget skipped masks the affected values whole.

@@ -361,3 +361,60 @@ def test_a_split_into_the_next_key_beside_the_same_key_whole_is_still_redacted()
                                    tail_key: f"key {FAKE_AWS_KEY}"}})
     _assert_no_half(result, verdict)
     assert f"tool_input.x.{REDACTED}" in {f.locator for f in result.findings}
+
+
+# --- values too short, or too plainly identifiers, to scan alone --------------
+
+TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def test_a_short_value_and_the_rest_of_the_secret_are_masked_on_both_sides():
+    out = _forwarded(_content(prompt=STRIPE[:5], response=f"{STRIPE[5:]} ok"))
+    assert out["prompt"].startswith("[redacted:"), out
+    assert STRIPE[5:] not in json.dumps(out), out
+
+
+def test_short_values_and_plain_identifiers_beside_a_secret_are_unchanged():
+    out = _forwarded(_content(**{"session.id": "abc", "trace_id": TRACE, "success": "true",
+                                 "prompt": f"use {STRIPE} now", "response": "ok"}))
+    assert STRIPE not in json.dumps(out)
+    assert (out["session.id"], out["trace_id"], out["success"], out["response"]) == (
+        "abc", TRACE, "true", "ok")
+
+
+class _Hex:
+    name, tier = "hex", 0
+
+    def scan(self, units):
+        import re as _re
+        return [Finding(self.name, "block", u.locator, "0" * 64, None,
+                        start=m.start(), end=m.end())
+                for u in units for m in _re.finditer(r"[0-9a-f]{32}", u.text)]
+
+
+def test_a_match_wholly_in_a_plain_identifier_is_not_a_finding():
+    record = _content(**{"trace_id": TRACE, "prompt": "hello there, you"})
+    assert scan(records_units([record]), [_Hex()], Budget(60_000)).findings == []
+
+
+def test_a_seam_only_unit_is_not_scanned_alone():
+    units = [ScanUnit("u0", None, "hello there"),
+             ScanUnit("u1", None, STRIPE, seam_only=True)]
+    assert scan(units, [T0RegexDetector()], Budget(60_000)).findings == []
+
+
+def test_seam_only_units_do_not_count_against_the_unit_cap(monkeypatch):
+    monkeypatch.setattr(core, "MAX_SCAN_UNITS", 2)
+    units = [ScanUnit("u0", None, "abc", seam_only=True), *_units("hello there", "more words"),
+             ScanUnit("u3", None, "def", seam_only=True)]
+    result = scan(units, [T0RegexDetector()], Budget(60_000))
+    assert core.UNSCANNED_CAPPED not in result.detectors_skipped
+
+
+def test_seam_only_units_do_not_cap_the_records_units(monkeypatch):
+    import forgd_verdict.otel.extract as otel_extract
+    monkeypatch.setattr(otel_extract, "MAX_SCAN_UNITS", 2)
+    record = _content(**{"a": "x", "b": "y", "c": "z", "prompt": "hello there"})
+    units = records_units([record])
+    assert not units.capped
+    assert [u.text for u in units if u.seam_only] == ["y", "z"]

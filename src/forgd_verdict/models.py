@@ -162,6 +162,11 @@ class ScanUnit:
     # Text a tool returned or an attachment carried: a tool_result's
     # content or an attachment's text, as `extract.frame_units` marks them.
     tool_content: bool = False
+    # Joined to its neighbours in seam windows but not scanned alone: an
+    # OTel value too short, or too plainly an identifier, to scan by
+    # itself, which can still hold one side of a secret split across two
+    # values.
+    seam_only: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str):  # pragma: no cover - guard

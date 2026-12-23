@@ -90,7 +90,7 @@ def test_a_header_ending_one_group_does_not_pair_with_the_next_group():
     assert not [f for f in turns[a].findings if f.detector == "gitleaks:private-key"]
 
 
-def test_gitleaks_launches_once_for_each_group_with_text(monkeypatch):
+def test_gitleaks_launches_once_for_each_group(monkeypatch):
     gitleaks = _gitleaks()
     streams: list[str] = []
     run = GitleaksDetector._run_subprocess
@@ -111,9 +111,10 @@ def test_gitleaks_launches_once_for_each_group_with_text(monkeypatch):
     assert len(out) == 7
     scans = [s for s in streams if "group " in s]
     assert len(scans) == len(texty)
-    # The metadata guard's launches, whatever the number of groups: one for
-    # the attribution hints and one for the records' metadata fields.
-    assert len(streams) - len(scans) == 2
+    # One for the seams between each text-less group's identity values,
+    # and the metadata guard's launches, whatever the number of groups: one
+    # for the attribution hints and one for the records' metadata fields.
+    assert len(streams) - len(scans) == len(empty) + 2
     for i, stream in enumerate(scans):
         assert sum(f"group {j} " in stream for j in range(len(texty))) == 1
         assert f"group {i} says hello" in stream

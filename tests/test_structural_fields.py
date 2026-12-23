@@ -170,7 +170,7 @@ def test_a_repeated_otel_identity_value_is_one_unit():
     assert texts == sorted([event, session])
 
 
-def test_plain_otel_identity_values_add_no_unit():
+def test_plain_otel_identity_values_are_not_scanned_alone():
     from forgd_verdict.otel.extract import records_units
 
     plain = {"session.id": _uuid(3),
@@ -179,5 +179,6 @@ def test_plain_otel_identity_values_add_no_unit():
              "span_id": "b7ad6b7169203331",
              "tool_use_id": TOOLU}
     records = _otel([{"event.name": "x", **plain}])
-    texts = [u.text for u in records_units(records)]
-    assert not set(plain.values()) & set(texts)
+    units = records_units(records)
+    assert not set(plain.values()) & {u.text for u in units if not u.seam_only}
+    assert set(plain.values()) <= {u.text for u in units if u.seam_only}

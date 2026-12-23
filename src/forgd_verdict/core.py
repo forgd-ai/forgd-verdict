@@ -14,7 +14,7 @@ import itertools
 import logging
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -1020,13 +1020,15 @@ def _seam_windows(run: list[tuple[ScanUnit, str]],
 
 
 def _on_seams(found: Iterable[Finding],
-              seams: dict[str, SeamParts] | _SeamPartsOf) -> list[Finding]:
+              seams: dict[str, SeamParts] | _SeamPartsOf,
+              seam_only: Container[str] = frozenset()) -> list[Finding]:
     """`found`, each finding on a seam moved to the units its match lies in.
 
     The finding takes the locator of the first such unit and lists the rest
     in `seam_others`, without a span. With no span, or a span no part
     overlaps, it lies in every unit of its window. A finding not on a seam
-    keeps no `seam_others`."""
+    keeps no `seam_others`. A finding whose match lies wholly in one unit
+    of `seam_only` is dropped: that unit is not scanned alone."""
     found = list(found)
     if isinstance(seams, _SeamPartsOf):
         seams.prime(f.locator for f in found)
@@ -1047,6 +1049,8 @@ def _on_seams(found: Iterable[Finding],
                 k += 1
             hit = tuple(overlap) or parts
         locators = list(dict.fromkeys(loc for loc, _, _ in hit))
+        if len(locators) == 1 and locators[0] in seam_only:
+            continue
         out.append(replace(f, locator=locators[0], start=None, end=None,
                            seam_others=tuple(locators[1:])))
     return out
@@ -1231,6 +1235,9 @@ def scan(
 ) -> ScanResult:
     """Run detectors over units in tier order, dropping T2 if budget is gone.
 
+    A unit marked `seam_only` is not scanned alone and does not count
+    against the cap; it takes part only in the seams between its neighbours.
+
     At most the last MAX_SCAN_UNITS units are scanned. Over that, or when
     `units` is an `extract.Units` whose extraction stopped at the cap,
     UNSCANNED_CAPPED is recorded, as it is when a T1 detector raises
@@ -1243,21 +1250,26 @@ def scan(
     holds a matched value in the clear.
     """
     capped = getattr(units, "capped", False)
-    units = list(units)
+    joined = list(units)
     result = ScanResult()
-    if capped or len(units) > MAX_SCAN_UNITS:
+    scanned = [i for i, u in enumerate(joined) if not u.seam_only]
+    if capped or len(scanned) > MAX_SCAN_UNITS:
         log.warning("too many units to scan; the earliest were not scanned",
-                    extra={"fields": {"units": len(units), "limit": MAX_SCAN_UNITS}})
-        units = units[-MAX_SCAN_UNITS:]
+                    extra={"fields": {"units": len(scanned), "limit": MAX_SCAN_UNITS}})
+        if len(scanned) > MAX_SCAN_UNITS:
+            joined = joined[scanned[-MAX_SCAN_UNITS]:]
         result.detectors_skipped.append(UNSCANNED_CAPPED)
+    # Seam-only units are joined into seams below and not scanned alone.
+    units = [u for u in joined if not u.seam_only]
+    seam_only = {u.locator for u in joined if u.seam_only}
     # Units whose text was folded before the detectors saw it. A span from
     # one of these indexes the folded string, and the sink replaces ranges
     # in the ORIGINAL -- so it would censor the wrong characters and leave
     # part of the secret in place. Collected once rather than per detector.
     decoded, over = _decoded(units, MAX_SCAN_UNITS - len(units))
     taken = [u.locator for u in decoded]
-    seams = _seam_units(units, taken)
-    seam_parts = _SeamPartsOf(units, taken)
+    seams = _seam_units(joined, taken)
+    seam_parts = _SeamPartsOf(joined, taken)
     if over:
         log.warning("too many decoded units to scan; the earliest were not scanned",
                     extra={"fields": {"limit": MAX_SCAN_UNITS}})
@@ -1294,8 +1306,8 @@ def scan(
             log.warning("detector failed; tier did not run", extra={"fields": {
                 "detector": detector.name, "reason": str(exc)}})
             continue
-        result.findings.extend(_placed(dedupe_findings(_on_seams(found, seam_parts)),
-                                       folded))
+        result.findings.extend(_placed(dedupe_findings(
+            _on_seams(found, seam_parts, seam_only)), folded))
         if finished:
             result.detectors_run.append(detector.name)
     if len(result.findings) > MAX_SCAN_FINDINGS:

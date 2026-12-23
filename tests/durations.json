@@ -84,7 +84,7 @@
 "tests/test_adversarial_shapes.py::test_shape_is_within_bounds[server-wide_list-256k]": 2.6,
 "tests/test_adversarial_shapes.py::test_shape_is_within_bounds[server-wrapped_base64-256k]": 2.0,
 "tests/test_collector_gitleaks_groups.py::test_a_header_ending_one_group_does_not_pair_with_the_next_group": 2.25,
-"tests/test_collector_gitleaks_groups.py::test_gitleaks_launches_once_for_each_group_with_text": 2.58,
+"tests/test_collector_gitleaks_groups.py::test_gitleaks_launches_once_for_each_group": 2.58,
 "tests/test_collector_gitleaks_groups.py::test_the_private_key_rule_spans_any_separator['\\\\n']": 0.38,
 "tests/test_collector_gitleaks_groups.py::test_the_private_key_rule_spans_any_separator['\\\\n\\\\n']": 0.44,
 "tests/test_collector_gitleaks_groups.py::test_the_private_key_rule_spans_any_separator['\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n']": 0.44,

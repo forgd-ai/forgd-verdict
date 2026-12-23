@@ -734,7 +734,7 @@ def test_empty_messages_and_records_past_the_cap_do_not_cap(monkeypatch):
                *(OtelRecord(kind="log", name="n", attributes={"prompt": f"prompt number {i}"})
                  for i in range(2))]
     units = otel_extract.records_units(records)
-    assert len(units) == 2 and not units.capped
+    assert len([u for u in units if not u.seam_only]) == 2 and not units.capped
 
 
 # -- adapter 3 shapes: every field is read or skipped by name ------------------

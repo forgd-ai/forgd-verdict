@@ -332,9 +332,12 @@ def _unrecognised(record: OtelRecord) -> list[str]:
 
 
 def record_units_by_key(
-    record: OtelRecord, index: int = 0
+    record: OtelRecord, index: int = 0, seam_only: bool = False
 ) -> list[tuple[str, ScanUnit]]:
     """(attribute key, ScanUnit), known content keys first.
+
+    With `seam_only`, a non-empty string under MIN_SCAN_CHARS that is not
+    an identity is included as a `seam_only` unit in its place.
 
     The keyed form exists because adapter 5 has to put a redacted value
     BACK on the attribute it came from, and the locator cannot be parsed
@@ -356,6 +359,10 @@ def record_units_by_key(
         if is_identity(key, value) or not isinstance(value, str):
             continue
         if len(value) < MIN_SCAN_CHARS:
+            if seam_only and value:
+                (known if key in CONTENT_KEYS else rest).append(
+                    (key, ScanUnit(locator=locator_key(base, key, position),
+                                   tool_name=tool_name, text=value, seam_only=True)))
             continue
         text = value[:MAX_UNIT_BYTES]
         # `payload` keeps the end of an over-limit value on `.tail`.
@@ -405,11 +412,13 @@ def record_units(record: OtelRecord, index: int = 0) -> list[ScanUnit]:
     return [unit for unit, _ in _record_units_known(record, index)]
 
 
-def _record_units_known(record: OtelRecord, index: int) -> list[tuple[ScanUnit, bool]]:
+def _record_units_known(record: OtelRecord, index: int,
+                        seam_only: bool = False) -> list[tuple[ScanUnit, bool]]:
     """`record_units`, each unit paired with whether its key is in
-    CONTENT_KEYS. A tail is paired as its head is."""
+    CONTENT_KEYS. A tail is paired as its head is. `seam_only` is passed to
+    `record_units_by_key`."""
     units: list[tuple[ScanUnit, bool]] = []
-    for key, unit in record_units_by_key(record, index):
+    for key, unit in record_units_by_key(record, index, seam_only):
         known = key in CONTENT_KEYS
         units.append((unit, known))
         value = record.attributes.get(key)
@@ -427,26 +436,38 @@ _PLAIN_IDENTITY = re.compile(
     r"|[0-9a-f]{16}|[0-9a-f]{32}")
 
 
-def _identity_units(record: OtelRecord, index: int) -> list[tuple[str, ScanUnit]]:
+def _identity_units(record: OtelRecord, index: int,
+                    seam_only: bool = False) -> list[tuple[str, ScanUnit]]:
     """(attribute key, structural unit) for the attributes `record_units`
     leaves out as identity, each a string of at least MIN_SCAN_CHARS
-    characters that is not a _PLAIN_IDENTITY or an API_TOOL_ID."""
+    characters that is not a _PLAIN_IDENTITY or an API_TOOL_ID.
+
+    With `seam_only`, every other non-empty identity string is included as
+    a `seam_only` unit in its place."""
     base = locator_key(f"otel[{index}]", record.name or record.kind, 0)
     tool_name = record.attributes.get("tool_name") or None
-    return [
-        (key, ScanUnit(locator=locator_key(base, key, position), tool_name=tool_name,
-                       text=value, structural=True))
-        for position, (key, value) in enumerate(record.attributes.items())
-        if isinstance(value, str) and len(value) >= MIN_SCAN_CHARS
-        and is_identity(key, value)
-        and not _PLAIN_IDENTITY.fullmatch(value) and not API_TOOL_ID.fullmatch(value)
-    ]
+    out = []
+    for position, (key, value) in enumerate(record.attributes.items()):
+        if not isinstance(value, str) or not value or not is_identity(key, value):
+            continue
+        plain = (len(value) < MIN_SCAN_CHARS or bool(_PLAIN_IDENTITY.fullmatch(value))
+                 or bool(API_TOOL_ID.fullmatch(value)))
+        if plain and not seam_only:
+            continue
+        out.append((key, ScanUnit(locator=locator_key(base, key, position),
+                                  tool_name=tool_name, text=value, structural=True,
+                                  seam_only=plain)))
+    return out
 
 
 def records_units(records: list[OtelRecord]) -> Units:
     """`record_units` of each record, in order, then one structural unit per
     distinct identity attribute and value, at most MAX_SCAN_UNITS units in
     all, and capped when there were more.
+
+    Short values and plain identifiers come as `seam_only` units, which do
+    not count against the cap: at most MAX_SCAN_UNITS of them are kept, the
+    last ones, and dropping the rest does not cap the result.
 
     Over the cap, units of CONTENT_KEYS are kept first, the last ones when
     they alone are over it, then the last of the other content units, then
@@ -455,21 +476,25 @@ def records_units(records: list[OtelRecord]) -> Units:
     marked: list[tuple[ScanUnit, int]] = [
         (unit, 2 if is_known else 1)
         for i, record in enumerate(records)
-        for unit, is_known in _record_units_known(record, i)]
+        for unit, is_known in _record_units_known(record, i, seam_only=True)]
     seen: set[tuple[str, str]] = set()
     for i, record in enumerate(records):
-        for key, unit in _identity_units(record, i):
+        for key, unit in _identity_units(record, i, seam_only=True):
             if (key, unit.text) not in seen:
                 seen.add((key, unit.text))
                 marked.append((unit, 0))
-    if len(marked) <= MAX_SCAN_UNITS:
-        return Units(unit for unit, _ in marked)
+    only = [j for j, (unit, _) in enumerate(marked) if unit.seam_only]
+    dropped = set(only[:-MAX_SCAN_UNITS])
+    scanned = [j for j, (unit, _) in enumerate(marked) if not unit.seam_only]
+    if len(scanned) <= MAX_SCAN_UNITS:
+        return Units(unit for j, (unit, _) in enumerate(marked) if j not in dropped)
     kept: list[int] = []
     for rank in (2, 1, 0):
         room = MAX_SCAN_UNITS - len(kept)
         if room <= 0:
             break
-        kept += [j for j, (_, r) in enumerate(marked) if r == rank][-room:]
+        kept += [j for j in scanned if marked[j][1] == rank][-room:]
+    kept += [j for j in only if j not in dropped]
     out = Units(marked[j][0] for j in sorted(kept))
     out.capped = True
     return out
