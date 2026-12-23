@@ -262,6 +262,58 @@ def test_each_push_looks_its_version_up_again_first():
     assert release.index("gh release view") < release.index("gh release create")
 
 
+TAG_MISS = ('Error: failed to perform "Tag" on destination: sha256:' + "0" * 64
+            + ": not found")
+
+
+def _push_with(tmp_path, answers: list[tuple[int, str]]) -> tuple[int, int, str]:
+    """Run the chart step's push loop with a `helm` that gives `answers` in
+    turn: (exit code, output). Returns the loop's exit code, the number of
+    pushes and what it printed."""
+    import subprocess
+
+    run = _step("chart", "helm push")["run"]
+    begin = run.index("for attempt in")
+    loop = run[begin:run.index("\ndone\n", begin) + len("\ndone\n")]
+    for i, (code, out) in enumerate(answers, 1):
+        (tmp_path / f"{i}.code").write_text(str(code))
+        (tmp_path / f"{i}.out").write_text(out)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm = bin_dir / "helm"
+    helm.write_text(f"""#!/bin/bash
+d={tmp_path}
+n=$(( $(cat "$d/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/calls"
+cat "$d/$n.out"; exit "$(cat "$d/$n.code")"
+""")
+    helm.chmod(0o755)
+    proc = subprocess.run(["bash", "-c", f"set -euo pipefail\nsleep() {{ :; }}\n{loop}"],
+                          capture_output=True, text=True,
+                          env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PACKAGE": "p.tgz",
+                               "CHART_REPO": "oci://ghcr.io/x/charts"})
+    return proc.returncode, int((tmp_path / "calls").read_text()), proc.stdout
+
+
+def test_the_chart_push_retries_a_tag_ghcr_has_not_caught_up_with(tmp_path):
+    """Mutation: drop the retry, or stop the loop from breaking on success."""
+    code, calls, out = _push_with(tmp_path, [(1, TAG_MISS), (1, TAG_MISS),
+                                             (0, "Digest: sha256:" + "1" * 64)])
+    assert (code, calls) == (0, 3), out
+
+
+def test_the_chart_push_fails_at_once_on_any_other_error(tmp_path):
+    """Mutation: retry every error."""
+    code, calls, out = _push_with(tmp_path, [(1, "Error: unauthorized"), (0, "ok")])
+    assert (code, calls) == (1, 1), out
+
+
+def test_the_chart_push_gives_up_after_five_tag_misses(tmp_path):
+    """Mutation: loop without bound, or end the loop without failing."""
+    code, calls, out = _push_with(tmp_path, [(1, TAG_MISS)] * 6)
+    assert (code, calls) == (1, 5), out
+    assert "::error::GHCR could not tag the pushed chart" in out
+
+
 def test_a_lookup_that_cannot_tell_fails_the_release():
     """Only "not found" (or 404) counts as absent, and "denied" only before
     the first release. Mutation: treat any lookup error as absent."""

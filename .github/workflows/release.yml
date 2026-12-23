@@ -518,7 +518,26 @@ jobs:
               echo "::warning::GHCR denied the lookup of chart forgd-verdict $CHART_VERSION; $GITHUB_REPOSITORY has no release yet, so the chart is taken to be absent: $(cat "$err")" ;;
             *) echo "::error::could not tell whether chart forgd-verdict $CHART_VERSION is in $CHART_REPO: $(cat "$err")"; exit 1 ;;
           esac
-          out=$(helm push "$PACKAGE" "$CHART_REPO" 2>&1) || { echo "$out"; exit 1; }
+          # helm push uploads the manifest by digest, then reads it back to
+          # tag it, and GHCR can answer "not found" for a manifest it has just
+          # accepted. Only that error is retried; a second push of the same
+          # package re-sends nothing GHCR already holds.
+          for attempt in 1 2 3 4 5; do
+            if out=$(helm push "$PACKAGE" "$CHART_REPO" 2>&1); then
+              break
+            fi
+            echo "$out"
+            case "$out" in
+              *'failed to perform "Tag" on destination'*": not found"*) ;;
+              *) exit 1 ;;
+            esac
+            if [ "$attempt" = 5 ]; then
+              echo "::error::GHCR could not tag the pushed chart after $attempt attempts"
+              exit 1
+            fi
+            echo "::warning::GHCR could not yet tag the pushed chart; retrying in $((attempt * 10)) s"
+            sleep $((attempt * 10))
+          done
           echo "$out"
           digest=$(printf '%s\n' "$out" | sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p')
           if [ -z "$digest" ]; then
