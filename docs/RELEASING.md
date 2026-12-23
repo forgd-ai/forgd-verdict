@@ -63,7 +63,10 @@ settings before the first `v*` tag is pushed.
    alongside the images and chart, so an upload PyPI refuses leaves the
    version on GHCR and not on PyPI, and the release is finished by cutting
    the next patch version. A failed image or chart push likewise leaves
-   the version on PyPI and is finished the same way.
+   the version on PyPI and is finished the same way. The chart push
+   retries, up to five times, the error GHCR gives when it cannot yet tag
+   a chart it has just accepted. A chart job that still fails without the
+   version on GHCR can be re-run: its lookup finds the version absent.
 5. **The `@forgd-ai/forgd-verdict-maintainers` team.** `.github/CODEOWNERS`
    names it as the owner of every path. Under the organization's Teams,
    create it with the release maintainers as members, and give it Write
