@@ -30,7 +30,7 @@ ARG GITLEAKS_VERSION=8.30.1
 # 0.52 needs 1.25 or later (see sidecar go.mod).
 # Both base images are pinned to the digest of their multi-arch index;
 # Dependabot's docker ecosystem moves the digest when the tag does.
-FROM golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS gitleaksd
+FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS gitleaksd
 WORKDIR /build
 COPY sidecar/gitleaksd/go.mod sidecar/gitleaksd/go.sum ./
 # go mod download has no retry of its own; a stream error from the module
@@ -49,7 +49,7 @@ RUN sh /tmp/collect_go_licenses.sh /out/gitleaksd /out/licenses
 # govulncheck flags in the release binary; its go.sum pins the source by
 # checksum. The build tag and the version ldflag are the upstream release
 # build's (.goreleaser.yml).
-FROM golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS gitleaks
+FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS gitleaks
 ARG GITLEAKS_VERSION
 WORKDIR /build
 COPY deploy/gitleaks-cli/go.mod deploy/gitleaks-cli/go.sum ./
