@@ -79,7 +79,7 @@ jobs:
           [[ "$host" =~ ^[a-z0-9.-]+$ ]] || { echo "::error::values.yaml ingress.host '$host'"; exit 1; }
           { echo "version=$version"; echo "chart=$chart"; echo "url=https://$host"; } >> "$GITHUB_OUTPUT"
 
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e  # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CD_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
