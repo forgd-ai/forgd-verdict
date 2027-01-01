@@ -69,7 +69,7 @@ RUN sh /tmp/collect_go_licenses.sh /out/gitleaks /out/licenses \
 # The forgd-verdict wheel. The build backend comes from build.txt, pinned and
 # hash-checked, and is used in place (--no-build-isolation) so the build
 # fetches nothing else. Only the wheel leaves this stage.
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS wheel
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS wheel
 WORKDIR /src
 COPY deploy/constraints/build.txt /tmp/build.txt
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/build.txt
@@ -77,7 +77,7 @@ COPY pyproject.toml hatch_build.py README.md LICENSE NOTICE ./
 COPY src ./src
 RUN pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /wheels .
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS base
 
 # gitleaks (T1), from the gitleaks stage.
 ARG GITLEAKS_VERSION
