@@ -9,8 +9,8 @@ description: |
 type: application
 # `version` is the chart's own version. appVersion names the image the
 # chart deploys.
-version: 0.1.30
-appVersion: "1.8.0"
+version: 0.1.31
+appVersion: "1.8.1"
 kubeVersion: ">=1.27.0-0"
 home: https://github.com/forgd-ai/forgd-verdict
 sources:
